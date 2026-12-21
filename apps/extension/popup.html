@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>BugSnap Recorder</title>
+    <style>
+      body {
+        width: 320px;
+        margin: 0;
+        padding: 16px;
+        background: #15151b;
+        color: #f5f3fa;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+        font-size: 12px;
+      }
+      .card {
+        background: #1d1d26;
+        border: 1px solid rgba(245, 243, 250, 0.07);
+        border-radius: 14px;
+        padding: 14px;
+        box-shadow: 6px 6px 14px rgba(7, 7, 11, 0.65), -4px -4px 10px rgba(58, 56, 78, 0.2);
+      }
+      h1 { font-size: 14px; margin: 0 0 4px; }
+      p { margin: 0 0 12px; color: #a09dac; line-height: 1.4; font-size: 11px; }
+      label { display: block; color: #a09dac; font-size: 11px; margin: 8px 0 4px; }
+      input[type="text"], input[type="url"] {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 7px 10px;
+        border-radius: 9px;
+        border: 1px solid rgba(245, 243, 250, 0.08);
+        background: #15151b;
+        color: #f5f3fa;
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+      }
+      .consent {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        margin: 10px 0;
+        color: #a09dac;
+        font-size: 11px;
+      }
+      .btns { display: flex; gap: 8px; margin-top: 10px; }
+      button {
+        flex: 1;
+        padding: 8px 10px;
+        border-radius: 9px;
+        border: none;
+        font-weight: 500;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      #startBtn { background: #8b5cf6; color: #fff; }
+      #stopBtn { background: #292936; color: #f5f3fa; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      .status {
+        margin-top: 10px;
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: #131319;
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+        color: #a09dac;
+      }
+      .err { color: #fb7185; margin-top: 8px; font-size: 11px; }
+      .ok { color: #4ade80; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+        <img src="icon.png" alt="BugSnap" width="24" height="24" style="border-radius:6px;object-fit:contain;" />
+        <h1 style="margin:0;">BugSnap Recorder</h1>
+      </div>
+      <p>Explicit user-initiated debugging only. Passwords, emails, and cards are masked at source.</p>
+
+      <label for="apiUrl">API Endpoint</label>
+      <input id="apiUrl" type="url" value="http://localhost:4000" />
+
+      <label for="apiKey">Project Ingest API Key</label>
+      <input id="apiKey" type="text" placeholder="bsk_live_..." />
+
+      <label for="allowedOrigins">Authorized Origins (comma-separated)</label>
+      <input id="allowedOrigins" type="text" placeholder="http://localhost:3000" value="http://localhost:3000" />
+
+      <label class="consent">
+        <input id="consentCheck" type="checkbox" />
+        <span>I confirm explicit authorization &amp; user consent to record the active tab.</span>
+      </label>
+
+      <div class="btns">
+        <button id="startBtn" type="button">Start Recording</button>
+        <button id="stopBtn" type="button" disabled>Stop &amp; Upload</button>
+      </div>
+
+      <div id="statusBox" class="status">Status: idle</div>
+      <div id="errorBox" class="err"></div>
+    </div>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: bugsnap-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: bugsnap
+      POSTGRES_USER: bugsnap
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bugsnap_dev_secret}
+    ports:
+      - "5432:5432"
+    volumes:
+      - bugsnap_pgdata:/var/lib/postgresql/data
+      - ./apps/api/src/db/schema.postgres.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bugsnap -d bugsnap"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: bugsnap-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - bugsnap_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    container_name: bugsnap-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - bugsnap_minio:/data
+
+volumes:
+  bugsnap_pgdata:
+  bugsnap_redis:
+  bugsnap_minio:

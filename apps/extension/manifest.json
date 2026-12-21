@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "BugSnap Authorized Recorder",
+  "version": "1.0.0",
+  "description": "Explicit, user-initiated debugging and session replay recorder strictly limited to authorized website origins.",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "scripting"
+  ],
+  "icons": {
+    "16": "icon.png",
+    "48": "icon.png",
+    "128": "icon.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "BugSnap Recorder",
+    "default_icon": "icon.png"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

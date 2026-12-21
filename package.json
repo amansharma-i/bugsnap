@@ -1,0 +1,30 @@
+{
+  "name": "bugsnap",
+  "version": "1.0.0",
+  "private": true,
+  "description": "BUGSNAP — Production-grade browser debugging and session replay SaaS platform",
+  "engines": {
+    "node": ">=22.0.0",
+    "npm": ">=10.0.0"
+  },
+  "workspaces": [
+    "packages/shared",
+    "packages/sdk",
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "build": "npm run build -w @bugsnap/shared && npm run build -w @bugsnap/sdk && npm run build -w @bugsnap/api && npm run build -w @bugsnap/web",
+    "build:shared": "npm run build -w @bugsnap/shared",
+    "build:sdk": "npm run build -w @bugsnap/sdk",
+    "build:api": "npm run build -w @bugsnap/api",
+    "build:web": "npm run build -w @bugsnap/web",
+    "dev:api": "npm run dev -w @bugsnap/api",
+    "dev:web": "npm run dev -w @bugsnap/web",
+    "db:seed": "npm run db:seed -w @bugsnap/api",
+    "typecheck": "npm run typecheck -w @bugsnap/shared && npm run typecheck -w @bugsnap/sdk && npm run typecheck -w @bugsnap/api && npm run typecheck -w @bugsnap/web",
+    "test": "npm run test -w @bugsnap/shared && npm run test -w @bugsnap/sdk && npm run test -w @bugsnap/api",
+    "test:e2e": "npm run test:e2e -w @bugsnap/web",
+    "lint": "npm run lint -w @bugsnap/web"
+  }
+}
