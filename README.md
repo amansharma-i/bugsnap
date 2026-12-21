@@ -4,6 +4,8 @@
 
 A production-grade, privacy-first browser debugging and session replay SaaS platform featuring a Dark Neomorphic interface, consent-gated Recording SDK (`@bugsnap/sdk`), Manifest V3 Browser Extension, modular Fastify v5 ingestion API, durable bounded queue, sandboxed declarative replay engine, bug reporting, and multi-tenant RBAC.
 
+**App Link: https://bugsnap.zeap.lol**
+
 ## Quick Start (Local Development)
 
 ```bash
