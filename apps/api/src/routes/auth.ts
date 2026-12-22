@@ -61,9 +61,10 @@ function sanitizeNextPath(raw: string | undefined): string {
 }
 
 function setAuthCookies(reply: FastifyReply, accessToken: string, refreshToken: string): void {
+  const sameSite = config.cookieSecure ? ('none' as const) : ('lax' as const);
   const common = {
     httpOnly: true,
-    sameSite: 'lax' as const,
+    sameSite,
     secure: config.cookieSecure,
     path: '/',
   };
@@ -72,8 +73,10 @@ function setAuthCookies(reply: FastifyReply, accessToken: string, refreshToken: 
 }
 
 function clearAuthCookies(reply: FastifyReply): void {
-  reply.clearCookie(ACCESS_COOKIE, { path: '/' });
-  reply.clearCookie(REFRESH_COOKIE, { path: '/' });
+  const sameSite = config.cookieSecure ? ('none' as const) : ('lax' as const);
+  const opts = { path: '/', sameSite, secure: config.cookieSecure };
+  reply.clearCookie(ACCESS_COOKIE, opts);
+  reply.clearCookie(REFRESH_COOKIE, opts);
 }
 
 function issueSessionTokens(
