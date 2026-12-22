@@ -6,7 +6,12 @@ import { CookieConsent } from '@/components/CookieConsent';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { PreferencesProvider } from '@/components/PreferencesProvider';
 
-const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000';
+const SITE_URL = (
+  process.env.NEXT_PUBLIC_SITE_URL ||
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : 'http://localhost:3000')
+).replace(/\/+$/, '');
 
 export const viewport: Viewport = {
   width: 'device-width',
@@ -56,14 +61,17 @@ export const metadata: Metadata = {
     title: 'BugSnap — Every bug has a story.',
     description:
       'Capture authorized browser sessions, mask sensitive inputs inside the SDK, replay timelines safely, and resolve bugs faster.',
-    images: [{ url: '/bugsnap-logo.png', width: 512, height: 512, alt: 'BugSnap Logo' }],
+    images: [
+      { url: '/showcase/hero-telemetry.jpg', width: 1200, height: 675, alt: 'BugSnap Telemetry & Session Replay' },
+      { url: '/bugsnap-logo.png', width: 512, height: 512, alt: 'BugSnap Logo' },
+    ],
   },
   twitter: {
     card: 'summary_large_image',
     title: 'BugSnap — Every bug has a story.',
     description:
       'Privacy-first browser debugging & session replay SaaS built for security-conscious developer teams.',
-    images: ['/bugsnap-logo.png'],
+    images: ['/showcase/hero-telemetry.jpg'],
   },
   robots: {
     index: true,
@@ -92,9 +100,17 @@ const jsonLd = {
       name: 'BugSnap',
       applicationCategory: 'DeveloperApplication',
       operatingSystem: 'Web, Chrome (Manifest V3)',
+      isAccessibleForFree: true,
+      license: 'https://opensource.org/licenses/MIT',
       offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
       description:
         'Consent-aware session replay, automated PII masking, error timeline inspection, and collaborative bug reporting.',
+    },
+    {
+      '@type': 'WebSite',
+      name: 'BugSnap',
+      url: SITE_URL,
+      description: 'Privacy-first browser debugging and session replay platform.',
     },
   ],
 };
