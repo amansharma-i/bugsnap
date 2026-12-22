@@ -450,6 +450,20 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       const tokens = issueSessionTokens(user.id, user.email, request.ip, request.headers['user-agent']);
       setAuthCookies(reply, tokens.accessToken, tokens.refreshToken);
 
+      const exchangeCode = generateOpaqueToken(24);
+      db.prepare(
+        `INSERT INTO oauth_exchanges (id, code_hash, user_id, session_id, access_token, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        newId('oex'),
+        hashOpaqueToken(exchangeCode),
+        user.id,
+        tokens.sid,
+        tokens.accessToken,
+        new Date(Date.now() + 60_000).toISOString(),
+        nowIso()
+      );
+
       writeAuditLog(db, {
         actorId: user.id,
         action: 'auth.google_login',
@@ -458,12 +472,79 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         ipAddress: request.ip,
       });
 
-      return reply.redirect(`${config.siteUrl}${safeNext}`);
+      return reply.redirect(
+        `${config.siteUrl}/auth/callback?code=${encodeURIComponent(exchangeCode)}&next=${encodeURIComponent(safeNext)}`
+      );
     } catch {
       return reply.redirect(
         `${config.siteUrl}/login?error=${encodeURIComponent('Google sign-in failed. Please try again.')}`
       );
     }
+  });
+
+  app.post('/api/v1/auth/google/exchange', { preHandler: authLimiter }, async (request, reply) => {
+    const body = request.body as { code?: string };
+    if (!body?.code || typeof body.code !== 'string') {
+      throw Errors.validation('Exchange code is required');
+    }
+
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT id, user_id, access_token, expires_at, used_at
+         FROM oauth_exchanges WHERE code_hash = ?`
+      )
+      .get(hashOpaqueToken(body.code)) as
+      | { id: string; user_id: string; access_token: string; expires_at: string; used_at: string | null }
+      | undefined;
+
+    if (!row || row.used_at || row.expires_at < nowIso()) {
+      throw Errors.unauthorized('Google sign-in session expired. Please try again.');
+    }
+
+    db.prepare(`UPDATE oauth_exchanges SET used_at = ? WHERE id = ?`).run(nowIso(), row.id);
+
+    const userRow = db
+      .prepare(
+        `SELECT id, email, name, bio, avatar_url, theme_preference, sound_enabled, shortcuts_enabled, email_notifications, mfa_enabled, email_verified, google_sub
+         FROM users WHERE id = ?`
+      )
+      .get(row.user_id) as Record<string, unknown> | undefined;
+
+    if (!userRow) {
+      throw Errors.unauthorized('User not found');
+    }
+
+    const memberships = db
+      .prepare(
+        `SELECT o.id, o.name, o.slug, o.logo_url, o.is_demo, m.role
+         FROM memberships m
+         JOIN organizations o ON o.id = m.organization_id
+         WHERE m.user_id = ?
+         ORDER BY m.created_at ASC`
+      )
+      .all(row.user_id) as Array<{
+        id: string;
+        name: string;
+        slug: string;
+        logo_url: string;
+        is_demo: number;
+        role: 'owner' | 'admin' | 'developer' | 'viewer';
+      }>;
+
+    return ok(reply, {
+      accessToken: row.access_token,
+      user: serializeUserRow(userRow as Parameters<typeof serializeUserRow>[0]),
+      organizations: memberships.map((m) => ({
+        id: m.id,
+        name: m.name,
+        slug: m.slug,
+        logoUrl: m.logo_url || '',
+        role: m.role,
+        isDemo: Boolean(m.is_demo),
+        permissions: getPermissionsForRole(m.role),
+      })),
+    });
   });
 
   app.post('/api/v1/auth/refresh', { preHandler: authLimiter }, async (request, reply) => {

@@ -24,9 +24,25 @@ let activeOrgIdMemory: string | null = null;
 
 export function setAccessToken(token: string | null): void {
   accessTokenMemory = token;
+  if (typeof window !== 'undefined') {
+    try {
+      if (token) sessionStorage.setItem('bugsnap_access_v1', token);
+      else sessionStorage.removeItem('bugsnap_access_v1');
+    } catch {
+      // ignore storage errors
+    }
+  }
 }
 
 export function getAccessToken(): string | null {
+  if (accessTokenMemory) return accessTokenMemory;
+  if (typeof window !== 'undefined') {
+    try {
+      accessTokenMemory = sessionStorage.getItem('bugsnap_access_v1');
+    } catch {
+      // ignore
+    }
+  }
   return accessTokenMemory;
 }
 
@@ -80,8 +96,9 @@ export async function apiRequest<T>(
   if (options?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (accessTokenMemory) {
-    headers.set('Authorization', `Bearer ${accessTokenMemory}`);
+  const currentToken = getAccessToken();
+  if (currentToken) {
+    headers.set('Authorization', `Bearer ${currentToken}`);
   }
   const orgId = getActiveOrgId();
   if (orgId && !headers.has('X-Organization-Id')) {
