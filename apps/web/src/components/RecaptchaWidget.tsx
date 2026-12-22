@@ -72,5 +72,9 @@ export function RecaptchaWidget({
 
   if (!SITE_KEY) return null;
 
-  return <div ref={containerRef} className="flex justify-center my-2" />;
+  return (
+    <div className="flex justify-center my-2">
+      <div ref={containerRef} className="rounded-[6px] overflow-hidden inline-flex" />
+    </div>
+  );
 }

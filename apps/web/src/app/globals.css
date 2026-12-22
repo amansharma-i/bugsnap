@@ -317,7 +317,6 @@ html.no-theme-transition *::after {
 
 /* Spatial frosted elevated surfaces */
 .neo-surface {
-  position: relative;
   background: var(--surface-primary);
   backdrop-filter: blur(18px) saturate(145%);
   -webkit-backdrop-filter: blur(18px) saturate(145%);

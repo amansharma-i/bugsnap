@@ -13,3 +13,4 @@ apps/web/playwright-report/
 apps/web/test-results/
 .DS_Store
 Thumbs.db
+.vercel

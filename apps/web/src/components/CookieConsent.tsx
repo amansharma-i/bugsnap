@@ -48,7 +48,7 @@ export function CookieConsent() {
           transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
           role="dialog"
           aria-label="Cookie preferences"
-          className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-6 sm:max-w-sm z-40 neo-surface p-5 space-y-3 shadow-[var(--shadow-float)]"
+          className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-6 sm:w-[360px] z-50 neo-surface p-5 space-y-3 shadow-[var(--shadow-float)]"
         >
           <div className="text-[14px] font-medium">Cookie preferences</div>
           <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed">
