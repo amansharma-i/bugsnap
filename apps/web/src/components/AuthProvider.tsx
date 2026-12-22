@@ -21,12 +21,15 @@ export interface AuthUser {
   shortcutsEnabled?: boolean;
   emailNotifications?: boolean;
   mfaEnabled: boolean;
+  emailVerified?: boolean;
+  authProvider?: 'google' | 'password';
 }
 
 export interface AuthOrg {
   id: string;
   name: string;
   slug: string;
+  logoUrl?: string;
   role: Role;
   isDemo: boolean;
   permissions?: string[];

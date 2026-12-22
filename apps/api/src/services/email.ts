@@ -210,3 +210,78 @@ export async function sendBugNotificationEmail(params: {
     text: `New ${params.severity} bug in ${params.projectName}: ${params.bugTitle} — ${config.siteUrl}/bugs/${params.bugId}`,
   });
 }
+
+export async function sendTeamInvitationEmail(params: {
+  to: string;
+  orgName: string;
+  inviterName: string;
+  role: string;
+  inviteUrl: string;
+}): Promise<EmailSendResult> {
+  const safeOrg = escapeHtml(params.orgName);
+  const safeInviter = escapeHtml(params.inviterName);
+  const safeRole = escapeHtml(params.role.toUpperCase());
+  const html = renderNeomorphicEmail({
+    preheader: `${params.inviterName} invited you to join ${params.orgName} on BugSnap`,
+    badge: `Workspace Invite · ${safeRole}`,
+    title: `Join ${params.orgName} on BugSnap`,
+    bodyHtml: `<p style="margin:0 0 12px 0;"><strong>${safeInviter}</strong> invited you to collaborate in the <strong>${safeOrg}</strong> workspace as a <strong>${safeRole}</strong>.</p>
+               <p style="margin:0;font-size:12px;color:#68707C;">This invitation link expires in 7 days. Sign in or create an account with <strong>${escapeHtml(params.to)}</strong> to accept.</p>`,
+    ctaLabel: 'Accept Invitation & Join',
+    ctaUrl: params.inviteUrl,
+  });
+  return sendResendEmail({
+    to: params.to,
+    subject: `${params.inviterName} invited you to ${params.orgName} on BugSnap`,
+    html,
+    text: `${params.inviterName} invited you to join ${params.orgName} (${params.role}) on BugSnap. Accept here: ${params.inviteUrl}`,
+  });
+}
+
+export async function sendVerificationCodeEmail(params: {
+  to: string;
+  name: string;
+  code: string;
+}): Promise<EmailSendResult> {
+  const safeName = escapeHtml(params.name);
+  const safeCode = escapeHtml(params.code);
+  const html = renderNeomorphicEmail({
+    preheader: `Your BugSnap verification code is ${params.code}`,
+    badge: 'Email Verification',
+    title: 'Verify your email address',
+    bodyHtml: `<p style="margin:0 0 12px 0;">Hi ${safeName}, enter this 6-digit verification code to confirm your BugSnap account:</p>
+               <div style="margin:12px 0;padding:14px 18px;border-radius:10px;background:#171A20;color:#F97316;font-family:ui-monospace,monospace;font-size:26px;font-weight:700;letter-spacing:0.28em;text-align:center;">${safeCode}</div>
+               <p style="margin:0;font-size:12px;color:#68707C;">This code expires in 15 minutes. If you did not create an account, you can safely ignore this email.</p>`,
+    ctaLabel: 'Open Verification Page',
+    ctaUrl: `${config.siteUrl}/verify-email`,
+  });
+  return sendResendEmail({
+    to: params.to,
+    subject: `${params.code} is your BugSnap verification code`,
+    html,
+    text: `Hi ${params.name}, your BugSnap verification code is ${params.code}. It expires in 15 minutes.`,
+  });
+}
+
+export async function sendPasswordResetEmail(params: {
+  to: string;
+  name: string;
+  resetUrl: string;
+}): Promise<EmailSendResult> {
+  const safeName = escapeHtml(params.name);
+  const html = renderNeomorphicEmail({
+    preheader: 'Reset your BugSnap workspace password',
+    badge: 'Account Recovery',
+    title: 'Reset your password',
+    bodyHtml: `<p style="margin:0 0 12px 0;">Hi ${safeName}, we received a request to reset the password for your BugSnap account.</p>
+               <p style="margin:0;font-size:12px;color:#68707C;">This recovery link expires in 30 minutes and revokes existing active sessions once used. If you did not request this, ignore this email.</p>`,
+    ctaLabel: 'Reset Password',
+    ctaUrl: params.resetUrl,
+  });
+  return sendResendEmail({
+    to: params.to,
+    subject: 'Reset your BugSnap password',
+    html,
+    text: `Reset your BugSnap password here (valid 30 minutes): ${params.resetUrl}`,
+  });
+}

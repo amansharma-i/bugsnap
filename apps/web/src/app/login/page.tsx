@@ -3,11 +3,12 @@
 import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { API_BASE, ApiClientError, apiRequest } from '@/lib/api';
+import { ApiClientError, apiRequest } from '@/lib/api';
 import { AuthOrg, AuthUser, useAuth } from '@/components/AuthProvider';
 import { usePreferences } from '@/components/PreferencesProvider';
 import { RecaptchaWidget } from '@/components/RecaptchaWidget';
 import { BugsnapLogoMark, IconShield } from '@/components/icons';
+import { GoogleAuthButton } from '@/components/GoogleAuthButton';
 import { SpatialAmbientBackdrop } from '@/components/SpatialMotion';
 import { playSound } from '@/lib/sound';
 
@@ -22,7 +23,7 @@ function LoginInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { setSession } = useAuth();
-  const { resolvedTheme } = usePreferences();
+  const { isDarkTheme } = usePreferences();
 
   const nextUrl = safeNextPath(searchParams.get('next'));
   const oauthError = searchParams.get('error');
@@ -99,19 +100,7 @@ function LoginInner() {
           )}
 
           {/* Google OAuth 2.0 Consent Button */}
-          <a
-            href={`${API_BASE}/api/v1/auth/google/start?next=${encodeURIComponent(nextUrl)}`}
-            onClick={() => playSound('click')}
-            className="neo-btn-secondary w-full text-xs py-2.5"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-              <path fill="#4285F4" d="M23.49 12.27c0-.82-.07-1.6-.21-2.36H12v4.47h6.44a5.51 5.51 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.57-5.15 3.57-8.73z" />
-              <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.9l-3.87-3c-1.07.72-2.44 1.15-4.06 1.15-3.13 0-5.78-2.11-6.73-4.96H1.27v3.1A12 12 0 0 0 12 24z" />
-              <path fill="#FBBC05" d="M5.27 14.29a7.2 7.2 0 0 1 0-4.58v-3.1H1.27a12 12 0 0 0 0 10.78l4-3.1z" />
-              <path fill="#EA4335" d="M12 4.75c1.76 0 3.34.6 4.58 1.8l3.44-3.44C17.95 1.18 15.24 0 12 0A12 12 0 0 0 1.27 6.61l4 3.1C6.22 6.86 8.87 4.75 12 4.75z" />
-            </svg>
-            Continue with Google
-          </a>
+          <GoogleAuthButton nextUrl={nextUrl} />
 
           <div className="flex items-center gap-3 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
             <div className="h-px flex-1 bg-[var(--border-subtle)]" />
@@ -134,7 +123,12 @@ function LoginInner() {
           </div>
 
           <div className="space-y-1.5">
-            <label htmlFor="password" className="text-xs font-medium text-[var(--text-secondary)]">Password</label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="password" className="text-xs font-medium text-[var(--text-secondary)]">Password</label>
+              <Link href="/forgot-password" className="text-[11px] text-[var(--accent-primary)] hover:underline">
+                Forgot password?
+              </Link>
+            </div>
             <input
               id="password"
               type="password"
@@ -148,27 +142,40 @@ function LoginInner() {
           </div>
 
           {mfaNeeded && (
-            <div className="space-y-1.5">
-              <label htmlFor="totp" className="text-xs font-medium text-[var(--accent-primary)]">
-                Two-Factor Code (TOTP)
-              </label>
+            <div className="neo-inset p-3.5 rounded-xl space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="totp" className="text-xs font-medium text-[var(--accent-primary)]">
+                  Two-Factor Code (TOTP)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMfaNeeded(false);
+                    setTotpCode('');
+                  }}
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  Cancel
+                </button>
+              </div>
               <input
                 id="totp"
                 type="text"
                 inputMode="numeric"
+                autoFocus
                 maxLength={6}
                 required
                 value={totpCode}
                 onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
                 placeholder="123456"
-                className="neo-input font-mono tracking-widest"
+                className="neo-input font-mono text-center tracking-[0.3em]"
               />
             </div>
           )}
 
           <RecaptchaWidget
             onToken={setRecaptchaToken}
-            theme={resolvedTheme === 'spatial-dark' ? 'dark' : 'light'}
+            theme={isDarkTheme ? 'dark' : 'light'}
           />
 
           <button type="submit" disabled={submitting} className="neo-btn-primary w-full mt-2">

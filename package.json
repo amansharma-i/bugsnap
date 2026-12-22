@@ -1,8 +1,9 @@
 {
   "name": "bugsnap",
   "version": "1.0.0",
+  "license": "MIT",
   "private": true,
-  "description": "BUGSNAP — Production-grade browser debugging and session replay SaaS platform",
+  "description": "BugSnap — Production-grade browser debugging and session replay SaaS platform",
   "engines": {
     "node": ">=22.0.0",
     "npm": ">=10.0.0"

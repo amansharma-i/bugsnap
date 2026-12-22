@@ -6,11 +6,22 @@ import { useAuth } from './AuthProvider';
 import { apiRequest } from '@/lib/api';
 import { playSound, setSoundEnabled as setAudioEngineEnabled } from '@/lib/sound';
 
-export type ResolvedTheme = 'spatial-light' | 'spatial-dark';
+export type ResolvedTheme = 'spatial-light' | 'spatial-dark' | 'linear-obsidian' | 'cyber-amber';
+
+export const THEME_META: Record<
+  ResolvedTheme,
+  { label: string; shortLabel: string; bg: string; isDark: boolean }
+> = {
+  'spatial-light': { label: 'Paper Studio', shortLabel: 'Light', bg: '#ECEEF2', isDark: false },
+  'spatial-dark': { label: 'Ember Graphite', shortLabel: 'Ember', bg: '#0C0E12', isDark: true },
+  'linear-obsidian': { label: 'Linear Obsidian', shortLabel: 'Obsidian', bg: '#010102', isDark: true },
+  'cyber-amber': { label: 'Cyber Amber', shortLabel: 'Amber', bg: '#090B0E', isDark: true },
+};
 
 interface PrefsContextValue {
   themePreference: ThemePreference;
   resolvedTheme: ResolvedTheme;
+  isDarkTheme: boolean;
   soundEnabled: boolean;
   shortcutsEnabled: boolean;
   setThemePreference: (theme: ThemePreference, persist?: boolean) => void;
@@ -24,6 +35,8 @@ const PrefsContext = createContext<PrefsContextValue | null>(null);
 function normalizeThemePref(raw: string | null | undefined): ResolvedTheme | 'system' {
   if (raw === 'spatial-dark' || raw === 'dark-neo' || raw === 'midnight') return 'spatial-dark';
   if (raw === 'spatial-light' || raw === 'light-neo') return 'spatial-light';
+  if (raw === 'linear-obsidian') return 'linear-obsidian';
+  if (raw === 'cyber-amber') return 'cyber-amber';
   return 'system';
 }
 
@@ -34,7 +47,6 @@ function resolveSystemTheme(): ResolvedTheme {
 
 export function PreferencesProvider({ children }: { children: React.ReactNode }) {
   const { user, refreshMe } = useAuth();
-  // Default = 'system' so BugSnap always starts in the user's own OS theme and live-switches!
   const [themePreference, setThemeState] = useState<ThemePreference>('system');
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>('spatial-dark');
   const [soundEnabled, setSoundState] = useState(true);
@@ -74,11 +86,12 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
     const apply = () => {
       const norm = normalizeThemePref(themePreference);
       const target: ResolvedTheme = norm === 'system' ? resolveSystemTheme() : norm;
+      const meta = THEME_META[target];
       setResolvedTheme(target);
       const root = document.documentElement;
       root.setAttribute('data-theme', target);
-      root.style.colorScheme = target === 'spatial-dark' ? 'dark' : 'light';
-      root.style.backgroundColor = target === 'spatial-dark' ? '#0C0E12' : '#ECEEF2';
+      root.style.colorScheme = meta.isDark ? 'dark' : 'light';
+      root.style.backgroundColor = meta.bg;
     };
     apply();
     if (themePreference !== 'system') return;
@@ -92,7 +105,7 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       const norm = normalizeThemePref(next);
       setThemeState(norm);
       localStorage.setItem('bugsnap_theme_v3', norm);
-      playSound('toggle');
+      playSound('theme');
       if (persist && user) {
         void apiRequest('/api/v1/auth/profile', {
           method: 'PATCH',
@@ -104,7 +117,7 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
   );
 
   const cycleTheme = useCallback(() => {
-    const order: Array<ThemePreference> = ['system', 'spatial-light', 'spatial-dark'];
+    const order: Array<ThemePreference> = ['system', 'spatial-light', 'spatial-dark', 'linear-obsidian', 'cyber-amber'];
     const idx = order.indexOf(normalizeThemePref(themePreference));
     const next = order[(idx + 1) % order.length] ?? 'system';
     setThemePreference(next);
@@ -120,10 +133,10 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
         void apiRequest('/api/v1/auth/profile', {
           method: 'PATCH',
           body: JSON.stringify({ soundEnabled: val }),
-        }).catch(() => {});
+        }).then(() => refreshMe()).catch(() => {});
       }
     },
-    [user]
+    [user, refreshMe]
   );
 
   const setShortcutsEnabled = useCallback(
@@ -135,10 +148,10 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
         void apiRequest('/api/v1/auth/profile', {
           method: 'PATCH',
           body: JSON.stringify({ shortcutsEnabled: val }),
-        }).catch(() => {});
+        }).then(() => refreshMe()).catch(() => {});
       }
     },
-    [user]
+    [user, refreshMe]
   );
 
   return (
@@ -146,6 +159,7 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       value={{
         themePreference,
         resolvedTheme,
+        isDarkTheme: THEME_META[resolvedTheme].isDark,
         soundEnabled,
         shortcutsEnabled,
         setThemePreference,

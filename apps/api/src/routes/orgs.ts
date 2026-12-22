@@ -7,6 +7,7 @@ import {
   paginationQuerySchema,
   updateMemberRoleSchema,
   updateOrgSchema,
+  uploadAvatarSchema,
   Role,
 } from '@bugsnap/shared';
 import { config } from '../config.js';
@@ -15,6 +16,8 @@ import { requireAuth, requirePermission } from '../middleware/auth.js';
 import { ok } from '../middleware/errorHandler.js';
 import { writeAuditLog } from '../services/audit.js';
 import { generateOpaqueToken, hashOpaqueToken, newId } from '../services/crypto.js';
+import { sendTeamInvitationEmail } from '../services/email.js';
+import { objectStorage } from '../services/storage.js';
 
 function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'org';
@@ -25,7 +28,7 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const rows = db
       .prepare(
-        `SELECT o.id, o.name, o.slug, o.is_demo, o.created_at, m.role
+        `SELECT o.id, o.name, o.slug, o.logo_url, o.is_demo, o.created_at, m.role
          FROM memberships m
          JOIN organizations o ON o.id = m.organization_id
          WHERE m.user_id = ?
@@ -35,6 +38,7 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         id: string;
         name: string;
         slug: string;
+        logo_url: string;
         is_demo: number;
         created_at: string;
         role: Role;
@@ -45,6 +49,7 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         id: r.id,
         name: r.name,
         slug: r.slug,
+        logoUrl: r.logo_url || '',
         role: r.role,
         isDemo: Boolean(r.is_demo),
         createdAt: r.created_at,
@@ -59,13 +64,14 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     const baseSlug = input.slug ?? slugify(input.name);
     const taken = db.prepare(`SELECT id FROM organizations WHERE slug = ?`).get(baseSlug);
     const slug = taken ? `${baseSlug}-${orgId.slice(-4).toLowerCase()}` : baseSlug;
+    const logoUrl = input.logoUrl ?? '';
     const ts = nowIso();
 
     withTransaction(db, () => {
       db.prepare(
-        `INSERT INTO organizations (id, name, slug, is_demo, created_at, updated_at)
-         VALUES (?, ?, ?, 0, ?, ?)`
-      ).run(orgId, input.name, slug, ts, ts);
+        `INSERT INTO organizations (id, name, slug, logo_url, is_demo, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)`
+      ).run(orgId, input.name, slug, logoUrl, ts, ts);
       db.prepare(
         `INSERT INTO memberships (id, organization_id, user_id, role, created_at)
          VALUES (?, ?, ?, 'owner', ?)`
@@ -77,22 +83,35 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         resourceType: 'organization',
         resourceId: orgId,
         ipAddress: request.ip,
+        metadata: { name: input.name },
       });
     });
 
-    return ok(reply, { id: orgId, name: input.name, slug, role: 'owner', isDemo: false }, 201);
+    return ok(reply, { id: orgId, name: input.name, slug, logoUrl, role: 'owner', isDemo: false }, 201);
   });
 
   app.patch('/api/v1/orgs/current', { preHandler: requirePermission('org:update') }, async (request, reply) => {
     const input = updateOrgSchema.parse(request.body);
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
-    if (input.name) {
-      db.prepare(`UPDATE organizations SET name = ?, updated_at = ? WHERE id = ?`).run(
-        input.name,
-        nowIso(),
-        orgId
-      );
+    const updates: string[] = [];
+    const params: Array<string> = [];
+
+    if (input.name !== undefined) {
+      updates.push('name = ?');
+      params.push(input.name);
+    }
+    if (input.logoUrl !== undefined) {
+      updates.push('logo_url = ?');
+      params.push(input.logoUrl);
+    }
+
+    if (updates.length > 0) {
+      updates.push('updated_at = ?');
+      params.push(nowIso());
+      params.push(orgId);
+      db.prepare(`UPDATE organizations SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+
       writeAuditLog(db, {
         organizationId: orgId,
         actorId: request.authUser!.id,
@@ -100,19 +119,80 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         resourceType: 'organization',
         resourceId: orgId,
         ipAddress: request.ip,
-        metadata: { name: input.name },
+        metadata: {
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.logoUrl !== undefined ? { logoUpdated: true } : {}),
+        },
       });
     }
+
     const row = db
-      .prepare(`SELECT id, name, slug, is_demo, created_at FROM organizations WHERE id = ?`)
-      .get(orgId) as { id: string; name: string; slug: string; is_demo: number; created_at: string };
+      .prepare(`SELECT id, name, slug, logo_url, is_demo, created_at FROM organizations WHERE id = ?`)
+      .get(orgId) as { id: string; name: string; slug: string; logo_url: string; is_demo: number; created_at: string };
     return ok(reply, {
       id: row.id,
       name: row.name,
       slug: row.slug,
+      logoUrl: row.logo_url || '',
       isDemo: Boolean(row.is_demo),
       createdAt: row.created_at,
     });
+  });
+
+  app.post(
+    '/api/v1/orgs/current/logo',
+    { bodyLimit: 4 * 1024 * 1024, preHandler: requirePermission('org:update') },
+    async (request, reply) => {
+      const input = uploadAvatarSchema.parse(request.body);
+      const data = Buffer.from(input.contentBase64, 'base64');
+      if (data.byteLength === 0 || data.byteLength > 2 * 1024 * 1024) {
+        throw Errors.payloadTooLarge('Workspace logo must be under 2 MiB');
+      }
+
+      const extMap: Record<string, string> = {
+        'image/png': 'png',
+        'image/jpeg': 'jpg',
+        'image/webp': 'webp',
+      };
+      const ext = extMap[input.mimeType] ?? 'png';
+      const orgId = request.orgCtx!.organizationId;
+      const fileId = `${orgId}-${Date.now()}.${ext}`;
+      await objectStorage.putObject(`org-logos/${fileId}`, data);
+
+      const logoUrl = `/api/v1/org-logos/${fileId}`;
+      const db = getDb();
+      db.prepare(`UPDATE organizations SET logo_url = ?, updated_at = ? WHERE id = ?`).run(
+        logoUrl,
+        nowIso(),
+        orgId
+      );
+
+      writeAuditLog(db, {
+        organizationId: orgId,
+        actorId: request.authUser!.id,
+        action: 'org.logo_updated',
+        resourceType: 'organization',
+        resourceId: orgId,
+        ipAddress: request.ip,
+      });
+
+      return ok(reply, { logoUrl }, 201);
+    }
+  );
+
+  app.get('/api/v1/org-logos/:fileId', async (request, reply) => {
+    const { fileId } = request.params as { fileId: string };
+    if (!/^[A-Za-z0-9_-]+-\d+\.(png|jpg|webp)$/.test(fileId)) {
+      throw Errors.notFound('Workspace logo not found');
+    }
+    const bytes = await objectStorage.getObject(`org-logos/${fileId}`);
+    if (!bytes) throw Errors.notFound('Workspace logo not found');
+    const mime = fileId.endsWith('.jpg') ? 'image/jpeg' : fileId.endsWith('.webp') ? 'image/webp' : 'image/png';
+    return reply
+      .header('Content-Type', mime)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Cache-Control', 'public, max-age=86400')
+      .send(bytes);
   });
 
   app.get('/api/v1/orgs/members', { preHandler: requirePermission('members:read') }, async (request, reply) => {
@@ -265,12 +345,67 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     );
   });
 
+  app.get('/api/v1/orgs/invitations/preview', async (request, reply) => {
+    const { token } = request.query as { token?: string };
+    if (!token || typeof token !== 'string') {
+      throw Errors.validation('Invitation token is required');
+    }
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT i.id, i.email, i.role, i.status, i.expires_at, o.name as org_name, o.logo_url as org_logo_url, u.name as inviter_name
+         FROM invitations i
+         JOIN organizations o ON o.id = i.organization_id
+         LEFT JOIN users u ON u.id = i.invited_by
+         WHERE i.token_hash = ?`
+      )
+      .get(hashOpaqueToken(token)) as
+      | {
+          id: string;
+          email: string;
+          role: Role;
+          status: string;
+          expires_at: string;
+          org_name: string;
+          org_logo_url: string;
+          inviter_name: string | null;
+        }
+      | undefined;
+
+    if (!row) {
+      throw Errors.notFound('Invitation not found');
+    }
+
+    const expired = row.expires_at < nowIso();
+    return ok(reply, {
+      id: row.id,
+      email: row.email,
+      role: row.role,
+      status: expired && row.status === 'pending' ? 'expired' : row.status,
+      expiresAt: row.expires_at,
+      orgName: row.org_name,
+      orgLogoUrl: row.org_logo_url || '',
+      inviterName: row.inviter_name ?? 'Workspace Admin',
+    });
+  });
+
   app.post('/api/v1/orgs/invitations', { preHandler: requirePermission('members:invite') }, async (request, reply) => {
     const input = inviteMemberSchema.parse(request.body);
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
     if (!canManageRole(request.orgCtx!.role, input.role)) {
       throw Errors.forbidden('Cannot invite member with this role');
+    }
+
+    const existingMember = db
+      .prepare(
+        `SELECT m.id FROM memberships m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.organization_id = ? AND LOWER(u.email) = LOWER(?)`
+      )
+      .get(orgId, input.email);
+    if (existingMember) {
+      throw Errors.conflict('This user is already a member of the workspace');
     }
 
     const token = generateOpaqueToken(28);
@@ -292,6 +427,18 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
       metadata: { email: input.email, role: input.role },
     });
 
+    const orgRow = db.prepare(`SELECT name FROM organizations WHERE id = ?`).get(orgId) as { name: string } | undefined;
+    const inviterRow = db.prepare(`SELECT name FROM users WHERE id = ?`).get(request.authUser!.id) as { name: string } | undefined;
+    const inviteUrl = `${config.siteUrl}/invite?token=${encodeURIComponent(token)}`;
+
+    const emailResult = await sendTeamInvitationEmail({
+      to: input.email,
+      orgName: orgRow?.name ?? 'BugSnap Workspace',
+      inviterName: inviterRow?.name ?? request.authUser!.email,
+      role: input.role,
+      inviteUrl,
+    });
+
     return ok(
       reply,
       {
@@ -300,6 +447,9 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
         role: input.role,
         status: 'pending',
         expiresAt,
+        inviteUrl,
+        emailSent: emailResult.sent,
+        emailReason: emailResult.reason,
         ...(config.isProd ? {} : { devOnlyInviteToken: token }),
       },
       201
@@ -309,10 +459,20 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/v1/orgs/invitations/:id', { preHandler: requirePermission('members:invite') }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const db = getDb();
+    const orgId = request.orgCtx!.organizationId;
     const r = db
       .prepare(`UPDATE invitations SET status = 'revoked' WHERE id = ? AND organization_id = ?`)
-      .run(id, request.orgCtx!.organizationId);
+      .run(id, orgId);
     if (r.changes === 0) throw Errors.notFound('Invitation not found');
+
+    writeAuditLog(db, {
+      organizationId: orgId,
+      actorId: request.authUser!.id,
+      action: 'member.invitation_revoked',
+      resourceType: 'invitation',
+      resourceId: id,
+      ipAddress: request.ip,
+    });
     return ok(reply, { revoked: true });
   });
 
@@ -331,7 +491,7 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
     if (!inv || inv.status !== 'pending' || inv.expires_at < nowIso()) {
       throw Errors.validation('Invitation is invalid or expired');
     }
-    if (inv.email !== request.authUser!.email) {
+    if (inv.email.toLowerCase() !== request.authUser!.email.toLowerCase()) {
       throw Errors.forbidden('Invitation was issued for a different email address');
     }
 
@@ -357,24 +517,40 @@ export async function orgRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/v1/orgs/audit-logs', { preHandler: requirePermission('audit:read') }, async (request, reply) => {
     const query = paginationQuerySchema.parse(request.query);
+    const { q } = request.query as { q?: string };
+    const search = typeof q === 'string' ? q.trim().toLowerCase() : '';
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
     const offset = (query.page - 1) * query.limit;
 
+    const whereParts = ['a.organization_id = ?'];
+    const params: Array<string | number> = [orgId];
+    if (search) {
+      whereParts.push('(LOWER(a.action) LIKE ? OR LOWER(a.resource_type) LIKE ? OR LOWER(COALESCE(u.name, \'\')) LIKE ? OR LOWER(COALESCE(u.email, \'\')) LIKE ?)');
+      const like = `%${search}%`;
+      params.push(like, like, like, like);
+    }
+    const whereSql = whereParts.join(' AND ');
+
     const totalRow = db
-      .prepare(`SELECT COUNT(*) as total FROM audit_logs WHERE organization_id = ?`)
-      .get(orgId) as { total: number };
+      .prepare(
+        `SELECT COUNT(*) as total
+         FROM audit_logs a
+         LEFT JOIN users u ON u.id = a.actor_id
+         WHERE ${whereSql}`
+      )
+      .get(...params) as { total: number };
 
     const rows = db
       .prepare(
         `SELECT a.id, a.action, a.resource_type, a.resource_id, a.ip_address, a.metadata_json, a.created_at, u.email as actor_email, u.name as actor_name
          FROM audit_logs a
          LEFT JOIN users u ON u.id = a.actor_id
-         WHERE a.organization_id = ?
+         WHERE ${whereSql}
          ORDER BY a.created_at DESC
          LIMIT ? OFFSET ?`
       )
-      .all(orgId, query.limit, offset) as Array<{
+      .all(...params, query.limit, offset) as Array<{
         id: string;
         action: string;
         resource_type: string;

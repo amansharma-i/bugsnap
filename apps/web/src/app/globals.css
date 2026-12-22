@@ -136,6 +136,130 @@ html[data-theme="spatial-dark"] {
   color-scheme: dark;
 }
 
+/* Linear Obsidian — DESIGN.md inspired (#010102 obsidian canvas + #5e6ad2 indigo-lavender) */
+html[data-theme="linear-obsidian"] {
+  --bg: #010102;
+  --bg-subtle: #08090a;
+  --sidebar-bg: rgba(15, 16, 17, 0.84);
+  --surface-primary: rgba(15, 16, 17, 0.86);
+  --surface-solid: #0f1011;
+  --surface-secondary: rgba(20, 21, 22, 0.82);
+  --surface-elevated: rgba(24, 25, 26, 0.92);
+  --surface-inset: #0a0b0c;
+  --surface-charcoal: #050506;
+  --surface-charcoal-raised: #0f1011;
+  --input-bg: rgba(15, 16, 17, 0.92);
+
+  --text-primary: #f7f8f8;
+  --text-secondary: #d0d6e0;
+  --text-muted: #8a8f98;
+  --text-on-charcoal: #f7f8f8;
+  --text-on-charcoal-muted: #8a8f98;
+
+  --accent-primary: #5e6ad2;
+  --accent-hover: #828fff;
+  --accent-signal: #5e6ad2;
+  --accent-gradient: linear-gradient(135deg, #6f7bf7 0%, #5e6ad2 60%, #4a55b8 100%);
+  --accent-text-gradient: linear-gradient(120deg, #f7f8f8 15%, #828fff 65%, #5e6ad2 100%);
+  --accent-soft: rgba(94, 106, 210, 0.16);
+  --accent-border: rgba(94, 106, 210, 0.45);
+  --accent-glow: 0 8px 30px -6px rgba(94, 106, 210, 0.45);
+
+  --status-success: #27a644;
+  --status-success-bg: rgba(39, 166, 68, 0.14);
+  --status-warning: #f5b942;
+  --status-warning-bg: rgba(245, 185, 66, 0.14);
+  --status-error: #f87171;
+  --status-error-bg: rgba(248, 113, 113, 0.14);
+
+  --border-subtle: #23252a;
+  --border-strong: #34343a;
+  --edge-highlight: rgba(255, 255, 255, 0.08);
+  --spotlight-color: rgba(94, 106, 210, 0.14);
+
+  --shadow-plane:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 2px 6px rgba(0, 0, 0, 0.6),
+    0 18px 42px -14px rgba(0, 0, 0, 0.85);
+  --shadow-raised:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 2px 6px rgba(0, 0, 0, 0.52);
+  --shadow-float:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 28px 68px -18px rgba(0, 0, 0, 0.92),
+    0 0 80px -28px rgba(94, 106, 210, 0.34);
+  --shadow-inset:
+    inset 0 1px 3px rgba(0, 0, 0, 0.65),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+
+  --orb-1: rgba(94, 106, 210, 0.18);
+  --orb-2: rgba(130, 143, 255, 0.1);
+  --orb-3: rgba(35, 37, 42, 0.22);
+  color-scheme: dark;
+}
+
+/* Cyber Amber — Tactical high-contrast telemetry cockpit */
+html[data-theme="cyber-amber"] {
+  --bg: #07090C;
+  --bg-subtle: #050608;
+  --sidebar-bg: rgba(13, 17, 23, 0.82);
+  --surface-primary: rgba(16, 20, 27, 0.84);
+  --surface-solid: #10141B;
+  --surface-secondary: rgba(13, 17, 23, 0.78);
+  --surface-elevated: rgba(22, 28, 38, 0.9);
+  --surface-inset: #090C10;
+  --surface-charcoal: #05070A;
+  --surface-charcoal-raised: #10141B;
+  --input-bg: rgba(9, 12, 16, 0.9);
+
+  --text-primary: #F8FAFC;
+  --text-secondary: #B0B8C4;
+  --text-muted: #7B8494;
+  --text-on-charcoal: #F8FAFC;
+  --text-on-charcoal-muted: #8E97A8;
+
+  --accent-primary: #F59E0B;
+  --accent-hover: #FBBF24;
+  --accent-signal: #F59E0B;
+  --accent-gradient: linear-gradient(135deg, #FBBF24 0%, #F59E0B 55%, #D97706 100%);
+  --accent-text-gradient: linear-gradient(120deg, #F8FAFC 15%, #FBBF24 65%, #F59E0B 100%);
+  --accent-soft: rgba(245, 158, 11, 0.14);
+  --accent-border: rgba(245, 158, 11, 0.42);
+  --accent-glow: 0 8px 30px -6px rgba(245, 158, 11, 0.42);
+
+  --status-success: #10B981;
+  --status-success-bg: rgba(16, 185, 129, 0.14);
+  --status-warning: #F59E0B;
+  --status-warning-bg: rgba(245, 158, 11, 0.14);
+  --status-error: #F43F5E;
+  --status-error-bg: rgba(244, 63, 94, 0.14);
+
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --edge-highlight: rgba(255, 255, 255, 0.08);
+  --spotlight-color: rgba(245, 158, 11, 0.12);
+
+  --shadow-plane:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 2px 6px rgba(0, 0, 0, 0.52),
+    0 18px 42px -14px rgba(0, 0, 0, 0.78);
+  --shadow-raised:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 2px 6px rgba(0, 0, 0, 0.45);
+  --shadow-float:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    0 28px 68px -18px rgba(0, 0, 0, 0.88),
+    0 0 80px -28px rgba(245, 158, 11, 0.32);
+  --shadow-inset:
+    inset 0 1px 3px rgba(0, 0, 0, 0.58),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+
+  --orb-1: rgba(245, 158, 11, 0.2);
+  --orb-2: rgba(16, 185, 129, 0.12);
+  --orb-3: rgba(217, 119, 6, 0.1);
+  color-scheme: dark;
+}
+
 html.no-theme-transition,
 html.no-theme-transition *,
 html.no-theme-transition *::before,
@@ -488,6 +612,45 @@ html[data-theme="spatial-dark"] .neo-btn-primary {
 
 .spatial-orb-b {
   animation: spatialDriftB 18s ease-in-out infinite;
+}
+
+/* Maximalist architectural HUD blueprint grid + corner reticles */
+.hud-grid-bg {
+  background-image:
+    linear-gradient(to right, var(--border-subtle) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border-subtle) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(ellipse 80% 65% at 50% 25%, #000 35%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 80% 65% at 50% 25%, #000 35%, transparent 100%);
+}
+
+.hud-reticle {
+  position: relative;
+}
+
+.hud-reticle::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background:
+    linear-gradient(to right, var(--accent-primary) 8px, transparent 8px) 0 0,
+    linear-gradient(to bottom, var(--accent-primary) 8px, transparent 8px) 0 0,
+    linear-gradient(to left, var(--accent-primary) 8px, transparent 8px) 100% 0,
+    linear-gradient(to bottom, var(--accent-primary) 8px, transparent 8px) 100% 0,
+    linear-gradient(to right, var(--accent-primary) 8px, transparent 8px) 0 100%,
+    linear-gradient(to top, var(--accent-primary) 8px, transparent 8px) 0 100%,
+    linear-gradient(to left, var(--accent-primary) 8px, transparent 8px) 100% 100%,
+    linear-gradient(to top, var(--accent-primary) 8px, transparent 8px) 100% 100%;
+  background-repeat: no-repeat;
+  background-size: 10px 1.5px, 1.5px 10px;
+  opacity: 0.45;
+  transition: opacity 200ms var(--ease-out);
+}
+
+.hud-reticle:hover::after {
+  opacity: 0.9;
 }
 
 /* Skip link for keyboard accessibility */

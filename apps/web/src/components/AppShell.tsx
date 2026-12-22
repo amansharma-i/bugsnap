@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAuth } from './AuthProvider';
-import { usePreferences } from './PreferencesProvider';
+import { ResolvedTheme, THEME_META, usePreferences } from './PreferencesProvider';
 import { SPATIAL_EASE, TACTILE_SPRING } from './SpatialMotion';
 import { API_BASE } from '@/lib/api';
 import { playSound } from '@/lib/sound';
@@ -44,7 +44,7 @@ const NAV_GROUPS = [
   },
 ];
 
-function ThemeQuickIcon({ resolved, pref }: { resolved: 'spatial-light' | 'spatial-dark'; pref: string }) {
+function ThemeQuickIcon({ resolved, pref }: { resolved: ResolvedTheme; pref: string }) {
   if (pref === 'system') {
     return (
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -53,7 +53,7 @@ function ThemeQuickIcon({ resolved, pref }: { resolved: 'spatial-light' | 'spati
       </svg>
     );
   }
-  if (resolved === 'spatial-dark') {
+  if (resolved !== 'spatial-light') {
     return (
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
@@ -83,7 +83,7 @@ function AppShellInner({
   const searchParams = useSearchParams();
   const router = useRouter();
   const { user, activeOrg, organizations, switchOrg, logout, loading, online } = useAuth();
-  const { themePreference, resolvedTheme, cycleTheme } = usePreferences();
+  const { themePreference, resolvedTheme, cycleTheme, soundEnabled, setSoundEnabled } = usePreferences();
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   useEffect(() => {
@@ -124,13 +124,6 @@ function AppShellInner({
     .slice(0, 2)
     .toUpperCase();
 
-  const themeLabel =
-    themePreference === 'system'
-      ? `System (${resolvedTheme === 'spatial-dark' ? 'Dark' : 'Light'})`
-      : themePreference === 'spatial-dark'
-      ? 'Dark graphite'
-      : 'Paper light';
-
   const SidebarInner = (
     <>
       <div className="flex items-center justify-between px-2 mb-5">
@@ -145,29 +138,52 @@ function AppShellInner({
         )}
       </div>
 
-      <div className="neo-panel p-2.5 mb-6">
-        <div className="text-[12px] text-[var(--text-muted)] px-1 mb-0.5">Workspace</div>
-        {organizations.length > 1 ? (
-          <select
-            value={activeOrg?.id ?? ''}
-            onChange={(e) => {
-              playSound('toggle');
-              switchOrg(e.target.value);
-            }}
-            className="w-full bg-transparent text-[13px] font-medium text-[var(--text-primary)] px-1 py-0.5 focus:outline-none"
+      <div className="neo-panel p-2.5 mb-6 space-y-2">
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[12px] text-[var(--text-muted)]">Workspace</span>
+          <Link
+            href="/team?new=1"
+            onClick={() => playSound('click')}
+            className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline"
           >
-            {organizations.map((org) => (
-              <option key={org.id} value={org.id} className="bg-[var(--surface-solid)] text-[var(--text-primary)]">
-                {org.name} ({org.role})
-              </option>
-            ))}
-          </select>
-        ) : (
-          <div className="px-1 flex items-center justify-between gap-2">
-            <span className="text-[13px] font-medium text-[var(--text-primary)] truncate">{activeOrg?.name}</span>
-            <span className="text-[12px] text-[var(--text-muted)] capitalize shrink-0">{activeOrg?.role}</span>
-          </div>
-        )}
+            + New
+          </Link>
+        </div>
+        <div className="flex items-center gap-2 px-1">
+          {activeOrg?.logoUrl ? (
+            <img
+              src={activeOrg.logoUrl.startsWith('http') ? activeOrg.logoUrl : `${API_BASE}${activeOrg.logoUrl}`}
+              alt={activeOrg.name}
+              className="w-6 h-6 rounded-[6px] object-cover border border-[var(--border-strong)] shrink-0"
+            />
+          ) : (
+            <div className="w-6 h-6 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-primary)] border border-[var(--accent-border)] flex items-center justify-center text-[10px] font-semibold shrink-0">
+              {(activeOrg?.name || 'W').slice(0, 2).toUpperCase()}
+            </div>
+          )}
+          {organizations.length > 1 ? (
+            <select
+              aria-label="Switch workspace"
+              value={activeOrg?.id ?? ''}
+              onChange={(e) => {
+                playSound('toggle');
+                switchOrg(e.target.value);
+              }}
+              className="w-full bg-transparent text-[13px] font-medium text-[var(--text-primary)] py-0.5 focus:outline-none truncate"
+            >
+              {organizations.map((org) => (
+                <option key={org.id} value={org.id} className="bg-[var(--surface-solid)] text-[var(--text-primary)]">
+                  {org.name} ({org.role})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="flex-1 min-w-0 flex items-center justify-between gap-2">
+              <span className="text-[13px] font-medium text-[var(--text-primary)] truncate">{activeOrg?.name}</span>
+              <span className="text-[12px] text-[var(--text-muted)] capitalize shrink-0">{activeOrg?.role}</span>
+            </div>
+          )}
+        </div>
       </div>
 
       <nav aria-label="Primary navigation" className="flex-1 overflow-y-auto space-y-6">
@@ -288,6 +304,14 @@ function AppShellInner({
             Offline — changes will retry once connection returns
           </div>
         )}
+        {user.emailVerified === false && (
+          <div className="bg-[var(--accent-soft)] border-b border-[var(--accent-border)] px-4 sm:px-6 py-2 flex items-center justify-between gap-3 text-[12px] text-[var(--text-primary)] shrink-0">
+            <span>Verify your email address ({user.email}) with the 6-digit code we sent.</span>
+            <Link href="/verify-email" className="font-medium text-[var(--accent-primary)] hover:underline shrink-0">
+              Verify now
+            </Link>
+          </div>
+        )}
 
         <header className="h-16 shrink-0 px-4 sm:px-6 lg:px-8 border-b border-[var(--border-subtle)] spatial-glass-bar flex items-center justify-between gap-3 z-20">
           <div className="flex items-center gap-3 min-w-0">
@@ -319,13 +343,35 @@ function AppShellInner({
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <button
               type="button"
+              onClick={() => setSoundEnabled(!soundEnabled)}
+              title={soundEnabled ? 'Mute tactile UI audio' : 'Enable tactile UI audio'}
+              aria-label={soundEnabled ? 'Mute tactile UI audio' : 'Enable tactile UI audio'}
+              className="neo-raised w-9 h-9 inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            >
+              {soundEnabled ? (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                </svg>
+              ) : (
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                  <path d="M22 9l-6 6M16 9l6 6" />
+                </svg>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={cycleTheme}
-              title={`Theme: ${themeLabel} (click to switch)`}
-              aria-label={`Switch theme, current: ${themeLabel}`}
+              title={`Theme: ${THEME_META[resolvedTheme].label} (click to switch)`}
+              aria-label={`Switch theme, current: ${THEME_META[resolvedTheme].label}`}
               className="neo-raised h-9 px-2.5 inline-flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
               <ThemeQuickIcon resolved={resolvedTheme} pref={themePreference} />
-              <span className="hidden xl:inline">{themeLabel}</span>
+              <span className="hidden xl:inline">
+                {themePreference === 'system' ? `Auto · ${THEME_META[resolvedTheme].shortLabel}` : THEME_META[resolvedTheme].shortLabel}
+              </span>
             </button>
 
             <button

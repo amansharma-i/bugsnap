@@ -63,10 +63,21 @@ CREATE TABLE IF NOT EXISTS password_resets (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS email_verifications (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_verifications_user ON email_verifications(user_id);
+
 CREATE TABLE IF NOT EXISTS organizations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   slug TEXT NOT NULL UNIQUE,
+  logo_url TEXT NOT NULL DEFAULT '',
   is_demo INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -320,6 +331,7 @@ function runMigrations(db: DatabaseSync): void {
     ['shortcuts_enabled', `ALTER TABLE users ADD COLUMN shortcuts_enabled INTEGER NOT NULL DEFAULT 1`],
     ['email_notifications', `ALTER TABLE users ADD COLUMN email_notifications INTEGER NOT NULL DEFAULT 1`],
     ['google_sub', `ALTER TABLE users ADD COLUMN google_sub TEXT`],
+    ['email_verified', `ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0`],
   ];
   for (const [col, sql] of additions) {
     if (!existing.has(col)) {
@@ -327,6 +339,12 @@ function runMigrations(db: DatabaseSync): void {
     }
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL`);
+
+  const orgCols = db.prepare(`PRAGMA table_info(organizations)`).all() as Array<{ name: string }>;
+  const existingOrg = new Set(orgCols.map((c) => c.name));
+  if (!existingOrg.has('logo_url')) {
+    db.exec(`ALTER TABLE organizations ADD COLUMN logo_url TEXT NOT NULL DEFAULT ''`);
+  }
 }
 
 export function createDatabase(filePath?: string): DatabaseSync {

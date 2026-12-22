@@ -37,7 +37,7 @@ export const loginSchema = z.object({
   recaptchaToken: z.string().max(4096).optional(),
 }).strict();
 
-export const THEME_PREFERENCES = ['spatial-light', 'spatial-dark', 'system', 'dark-neo', 'light-neo', 'midnight'] as const;
+export const THEME_PREFERENCES = ['spatial-light', 'spatial-dark', 'linear-obsidian', 'cyber-amber', 'system', 'dark-neo', 'light-neo', 'midnight'] as const;
 export type ThemePreference = (typeof THEME_PREFERENCES)[number];
 
 export const updateProfileSchema = z.object({
@@ -71,8 +71,13 @@ export const mfaVerifySchema = z.object({
   code: z.string().regex(/^\d{6}$/, 'Enter a 6-digit authenticator code'),
 }).strict();
 
+export const verifyEmailSchema = z.object({
+  code: z.string().regex(/^\d{6}$/, 'Enter the 6-digit verification code'),
+}).strict();
+
 export const passwordResetRequestSchema = z.object({
   email: z.string().email().max(254).transform((v) => v.toLowerCase().trim()),
+  recaptchaToken: z.string().max(4096).optional(),
 }).strict();
 
 export const passwordResetConfirmSchema = z.object({
@@ -80,13 +85,23 @@ export const passwordResetConfirmSchema = z.object({
   newPassword: passwordSchema,
 }).strict();
 
+const orgLogoUrlSchema = z
+  .string()
+  .max(512)
+  .refine(
+    (v) => v === '' || v.startsWith('/api/v1/org-logos/') || /^https:\/\/[^\s]+$/i.test(v),
+    'Logo URL must be a valid HTTPS URL or uploaded logo path'
+  );
+
 export const createOrgSchema = z.object({
   name: z.string().min(2).max(80).trim(),
   slug: slugSchema.optional(),
+  logoUrl: orgLogoUrlSchema.optional(),
 }).strict();
 
 export const updateOrgSchema = z.object({
   name: z.string().min(2).max(80).trim().optional(),
+  logoUrl: orgLogoUrlSchema.optional(),
 }).strict();
 
 export const inviteMemberSchema = z.object({

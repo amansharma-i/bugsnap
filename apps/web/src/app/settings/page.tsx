@@ -19,9 +19,11 @@ interface SessionRow {
 }
 
 const THEMES: Array<{ id: ThemePreference; label: string; desc: string; swatch: string }> = [
-  { id: 'system', label: 'System (default)', desc: 'Auto-switches with your OS', swatch: 'linear-gradient(135deg,#ECEEF2 50%,#0C0E12 50%)' },
-  { id: 'spatial-light', label: 'Paper & graphite', desc: 'White, gray and ember', swatch: 'linear-gradient(135deg,#FFFFFF 55%,#D9480F 55%)' },
-  { id: 'spatial-dark', label: 'Dark graphite', desc: 'Charcoal planes and ember', swatch: 'linear-gradient(135deg,#171B22 55%,#F97316 55%)' },
+  { id: 'system', label: 'System (default)', desc: 'Auto-switches between Paper Studio and Ember Graphite', swatch: 'linear-gradient(135deg,#ECEEF2 50%,#0C0E12 50%)' },
+  { id: 'spatial-light', label: 'Paper Studio', desc: 'Crisp white, cool gray, and ember orange', swatch: 'linear-gradient(135deg,#FFFFFF 55%,#C8430D 55%)' },
+  { id: 'spatial-dark', label: 'Ember Graphite', desc: 'Charcoal spatial planes and ember orange', swatch: 'linear-gradient(135deg,#171B22 55%,#F97316 55%)' },
+  { id: 'linear-obsidian', label: 'Linear Obsidian', desc: 'Deep #010102 obsidian canvas and #5e6ad2 indigo', swatch: 'linear-gradient(135deg,#010102 55%,#5e6ad2 55%)' },
+  { id: 'cyber-amber', label: 'Cyber Amber', desc: 'Tactical telemetry dark with amber and emerald signals', swatch: 'linear-gradient(135deg,#07090C 55%,#F59E0B 55%)' },
 ];
 
 export default function SettingsPage() {
@@ -171,6 +173,24 @@ export default function SettingsPage() {
     }
   }
 
+  async function disableMfa(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    try {
+      await apiRequest('/api/v1/auth/mfa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ code: mfaCode }),
+      });
+      setMfaCode('');
+      playSound('click');
+      setNotice('TOTP MFA disabled.');
+      void refreshMe();
+    } catch (err) {
+      playSound('error');
+      setError(err instanceof Error ? err.message : 'Unable to disable MFA');
+    }
+  }
+
   async function revokeSession(id: string) {
     setError('');
     try {
@@ -284,14 +304,47 @@ export default function SettingsPage() {
                 Configure authenticator app
               </button>
             )}
+            {user?.mfaEnabled && (
+              <form onSubmit={disableMfa} className="space-y-3 pt-1">
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  Enter a 6-digit code from your authenticator app to disable 2FA:
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    required
+                    maxLength={6}
+                    inputMode="numeric"
+                    placeholder="6-digit code"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ''))}
+                    className="neo-input font-mono tracking-widest flex-1"
+                  />
+                  <button type="submit" className="neo-btn-secondary text-[13px] text-[var(--status-error)] shrink-0">
+                    Disable 2FA
+                  </button>
+                </div>
+              </form>
+            )}
             {mfaSecret && (
               <form onSubmit={enableMfa} className="space-y-3">
-                <div className="neo-inset p-3 text-[12px] font-mono text-[var(--accent-primary)] break-all">
-                  Secret: {mfaSecret}
+                <div className="neo-inset p-3 text-[12px] font-mono text-[var(--accent-primary)] break-all flex items-center justify-between gap-2">
+                  <span>Secret: {mfaSecret}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(mfaSecret);
+                      playSound('click');
+                      setNotice('TOTP secret copied.');
+                    }}
+                    className="neo-btn-secondary h-7 px-2.5 text-[11px] shrink-0"
+                  >
+                    Copy
+                  </button>
                 </div>
                 <input
                   required
                   maxLength={6}
+                  inputMode="numeric"
                   placeholder="6-digit code"
                   value={mfaCode}
                   onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ''))}

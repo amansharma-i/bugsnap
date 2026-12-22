@@ -3,11 +3,12 @@
 import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { API_BASE, apiRequest } from '@/lib/api';
+import { apiRequest } from '@/lib/api';
 import { AuthOrg, AuthUser, useAuth } from '@/components/AuthProvider';
 import { usePreferences } from '@/components/PreferencesProvider';
 import { RecaptchaWidget } from '@/components/RecaptchaWidget';
 import { BugsnapLogoMark } from '@/components/icons';
+import { GoogleAuthButton } from '@/components/GoogleAuthButton';
 import { SpatialAmbientBackdrop } from '@/components/SpatialMotion';
 import { playSound } from '@/lib/sound';
 
@@ -23,7 +24,7 @@ function RegisterInner() {
   const searchParams = useSearchParams();
   const nextUrl = safeNextPath(searchParams.get('next'));
   const { setSession } = useAuth();
-  const { resolvedTheme } = usePreferences();
+  const { isDarkTheme } = usePreferences();
 
   const [name, setName] = useState('');
   const [organizationName, setOrganizationName] = useState('');
@@ -55,7 +56,7 @@ function RegisterInner() {
       });
       playSound('success');
       setSession(data);
-      router.replace(nextUrl);
+      router.replace(`/verify-email?next=${encodeURIComponent(nextUrl)}`);
     } catch (err) {
       playSound('error');
       setError(err instanceof Error ? err.message : 'Unable to register account');
@@ -83,13 +84,7 @@ function RegisterInner() {
             </div>
           )}
 
-          <a
-            href={`${API_BASE}/api/v1/auth/google/start?next=${encodeURIComponent(nextUrl)}`}
-            onClick={() => playSound('click')}
-            className="neo-btn-secondary w-full text-xs py-2.5"
-          >
-            Continue with Google
-          </a>
+          <GoogleAuthButton nextUrl={nextUrl} />
 
           <div className="space-y-1.5">
             <label htmlFor="name" className="text-xs font-medium text-[var(--text-secondary)]">Full name</label>
@@ -115,7 +110,7 @@ function RegisterInner() {
 
           <RecaptchaWidget
             onToken={setRecaptchaToken}
-            theme={resolvedTheme === 'spatial-dark' ? 'dark' : 'light'}
+            theme={isDarkTheme ? 'dark' : 'light'}
           />
 
           <button type="submit" disabled={submitting} className="neo-btn-primary w-full mt-2">
@@ -126,6 +121,15 @@ function RegisterInner() {
             By registering you agree to our{' '}
             <Link href="/legal/terms" className="text-[var(--accent-primary)] hover:underline">Terms</Link> &amp;{' '}
             <Link href="/legal/privacy" className="text-[var(--accent-primary)] hover:underline">Privacy Policy</Link>.
+          </p>
+          <p className="text-[11px] text-center text-[var(--text-secondary)]">
+            Already have an account?{' '}
+            <Link
+              href={`/login${nextUrl !== '/dashboard' ? `?next=${encodeURIComponent(nextUrl)}` : ''}`}
+              className="text-[var(--accent-primary)] hover:underline"
+            >
+              Sign in
+            </Link>
           </p>
         </form>
       </div>
