@@ -12,6 +12,9 @@ import { GoogleAuthButton } from '@/components/GoogleAuthButton';
 import { SpatialAmbientBackdrop } from '@/components/SpatialMotion';
 import { playSound } from '@/lib/sound';
 
+const SHOW_DEMO =
+  process.env.NODE_ENV !== 'production' || process.env.NEXT_PUBLIC_ENABLE_DEMO === 'true';
+
 function safeNextPath(raw: string | null): string {
   if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) {
     return '/dashboard';
@@ -183,10 +186,12 @@ function LoginInner() {
           </button>
 
           <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2.5">
-            <button type="button" onClick={fillDemo} className="neo-btn-secondary w-full text-xs">
-              <IconShield size={14} className="text-[#FBBF24]" />
-              Fill DEMO credentials (demo@bugsnap.dev)
-            </button>
+            {SHOW_DEMO && (
+              <button type="button" onClick={fillDemo} className="neo-btn-secondary w-full text-xs">
+                <IconShield size={14} className="text-[#FBBF24]" />
+                Fill DEMO credentials (demo@bugsnap.dev)
+              </button>
+            )}
             <p className="text-[11px] text-center text-[var(--text-secondary)]">
               New to BugSnap?{' '}
               <Link
