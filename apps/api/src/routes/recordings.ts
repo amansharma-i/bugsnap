@@ -7,88 +7,71 @@ import { writeAuditLog } from '../services/audit.js';
 import { getQueueStats } from '../services/queue.js';
 import { objectStorage } from '../services/storage.js';
 
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export async function recordingRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/v1/dashboard/stats', { preHandler: requirePermission('recordings:read') }, async (request, reply) => {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const totalRecordings = Number(
-      (db.prepare(`SELECT COUNT(*) as c FROM recordings WHERE organization_id = ?`).get(orgId) as { c: number }).c
-    );
-    const totalErrors = Number(
-      (db.prepare(`SELECT COUNT(*) as c FROM error_events WHERE organization_id = ?`).get(orgId) as { c: number }).c
-    );
-    const activeProjects = Number(
-      (db.prepare(`SELECT COUNT(*) as c FROM projects WHERE organization_id = ? AND status = 'active'`).get(orgId) as { c: number }).c
-    );
-    const openBugs = Number(
-      (db.prepare(`SELECT COUNT(*) as c FROM bug_reports WHERE organization_id = ? AND status IN ('open', 'investigating', 'in_progress')`).get(orgId) as { c: number }).c
-    );
-    const demoRecordings = Number(
-      (db.prepare(`SELECT COUNT(*) as c FROM recordings WHERE organization_id = ? AND is_demo = 1`).get(orgId) as { c: number }).c
-    );
+    const [totalRecordings, totalErrors, activeProjects, openBugs, demoRecordings, projects, recentRecs, recentErrs, activityLogs] =
+      await Promise.all([
+        db.collection('recordings').countDocuments({ organization_id: orgId }),
+        db.collection('error_events').countDocuments({ organization_id: orgId }),
+        db.collection('projects').countDocuments({ organization_id: orgId, status: 'active' }),
+        db.collection('bug_reports').countDocuments({
+          organization_id: orgId,
+          status: { $in: ['open', 'investigating', 'in_progress'] },
+        }),
+        db.collection('recordings').countDocuments({ organization_id: orgId, is_demo: 1 }),
+        db.collection('projects').find({ organization_id: orgId }).toArray() as Promise<Array<{ id: string; name: string }>>,
+        db
+          .collection('recordings')
+          .find({ organization_id: orgId })
+          .sort({ created_at: -1 })
+          .limit(6)
+          .toArray() as Promise<Array<Record<string, unknown>>>,
+        db
+          .collection('error_events')
+          .find({ organization_id: orgId })
+          .sort({ created_at: -1 })
+          .limit(8)
+          .toArray() as Promise<Array<Record<string, unknown>>>,
+        db
+          .collection('audit_logs')
+          .find({ organization_id: orgId })
+          .sort({ created_at: -1 })
+          .limit(8)
+          .toArray() as Promise<Array<Record<string, unknown>>>,
+      ]);
 
-    const recentRecordings = db
-      .prepare(
-        `SELECT r.id, r.session_id, r.project_id, p.name as project_name, r.status, r.source, r.page_url, r.page_title, r.duration_ms, r.event_count, r.error_count, r.is_demo, r.created_at
-         FROM recordings r
-         JOIN projects p ON p.id = r.project_id
-         WHERE r.organization_id = ?
-         ORDER BY r.created_at DESC
-         LIMIT 6`
-      )
-      .all(orgId) as Array<Record<string, unknown>>;
+    const projectMap = new Map(projects.map((p) => [p.id, p.name]));
 
-    const recentErrors = db
-      .prepare(
-        `SELECT e.id, e.recording_id, e.project_id, p.name as project_name, e.level, e.message, e.url, e.timestamp_ms, e.created_at
-         FROM error_events e
-         JOIN projects p ON p.id = e.project_id
-         WHERE e.organization_id = ?
-         ORDER BY e.created_at DESC
-         LIMIT 8`
-      )
-      .all(orgId) as Array<Record<string, unknown>>;
+    const actorIds = Array.from(
+      new Set(activityLogs.map((a) => a.actor_id).filter((v): v is string => typeof v === 'string'))
+    );
+    const actors =
+      actorIds.length > 0
+        ? ((await db
+            .collection('users')
+            .find({ id: { $in: actorIds } })
+            .toArray()) as Array<{ id: string; name: string }>)
+        : [];
+    const actorMap = new Map(actors.map((u) => [u.id, u.name]));
 
-    // Build 7-day trend buckets from actual DB records
     const trendDays: Array<{ date: string; errors: number; recordings: number }> = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date(Date.now() - i * 86400_000);
       const dayStr = d.toISOString().slice(0, 10);
-      const errCount = Number(
-        (
-          db
-            .prepare(`SELECT COUNT(*) as c FROM error_events WHERE organization_id = ? AND substr(created_at, 1, 10) = ?`)
-            .get(orgId, dayStr) as { c: number }
-        ).c
-      );
-      const recCount = Number(
-        (
-          db
-            .prepare(`SELECT COUNT(*) as c FROM recordings WHERE organization_id = ? AND substr(created_at, 1, 10) = ?`)
-            .get(orgId, dayStr) as { c: number }
-        ).c
-      );
+      const dayRegex = new RegExp(`^${dayStr}`);
+      const [errCount, recCount] = await Promise.all([
+        db.collection('error_events').countDocuments({ organization_id: orgId, created_at: { $regex: dayRegex } }),
+        db.collection('recordings').countDocuments({ organization_id: orgId, created_at: { $regex: dayRegex } }),
+      ]);
       trendDays.push({ date: dayStr, errors: errCount, recordings: recCount });
     }
-
-    const activity = db
-      .prepare(
-        `SELECT a.id, a.action, a.resource_type, a.resource_id, a.created_at, u.name as actor_name
-         FROM audit_logs a
-         LEFT JOIN users u ON u.id = a.actor_id
-         WHERE a.organization_id = ?
-         ORDER BY a.created_at DESC
-         LIMIT 8`
-      )
-      .all(orgId) as Array<{
-        id: string;
-        action: string;
-        resource_type: string;
-        resource_id: string | null;
-        created_at: string;
-        actor_name: string | null;
-      }>;
 
     return ok(reply, {
       metrics: {
@@ -99,11 +82,11 @@ export async function recordingRoutes(app: FastifyInstance): Promise<void> {
         hasDemoData: demoRecordings > 0,
       },
       trends: trendDays,
-      recentRecordings: recentRecordings.map((r) => ({
+      recentRecordings: recentRecs.map((r) => ({
         id: r.id,
         sessionId: r.session_id,
         projectId: r.project_id,
-        projectName: r.project_name,
+        projectName: projectMap.get(String(r.project_id)) ?? 'Project',
         status: r.status,
         source: r.source,
         pageUrl: r.page_url,
@@ -114,26 +97,26 @@ export async function recordingRoutes(app: FastifyInstance): Promise<void> {
         isDemo: Boolean(r.is_demo),
         createdAt: r.created_at,
       })),
-      recentErrors: recentErrors.map((e) => ({
+      recentErrors: recentErrs.map((e) => ({
         id: e.id,
         recordingId: e.recording_id,
         projectId: e.project_id,
-        projectName: e.project_name,
+        projectName: projectMap.get(String(e.project_id)) ?? 'Project',
         level: e.level,
         message: e.message,
         url: e.url,
         timestampMs: Number(e.timestamp_ms),
         createdAt: e.created_at,
       })),
-      activity: activity.map((a) => ({
+      activity: activityLogs.map((a) => ({
         id: a.id,
         action: a.action,
         resourceType: a.resource_type,
         resourceId: a.resource_id,
-        actorName: a.actor_name ?? 'System',
+        actorName: a.actor_id ? actorMap.get(String(a.actor_id)) ?? 'System' : 'System',
         createdAt: a.created_at,
       })),
-      queue: getQueueStats(db),
+      queue: await getQueueStats(db),
     });
   });
 
@@ -142,55 +125,37 @@ export async function recordingRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const clauses = ['r.organization_id = ?'];
-    const params: Array<string | number> = [orgId];
-
-    if (query.projectId) {
-      clauses.push('r.project_id = ?');
-      params.push(query.projectId);
-    }
-    if (query.status) {
-      clauses.push('r.status = ?');
-      params.push(query.status);
-    }
-    if (query.source) {
-      clauses.push('r.source = ?');
-      params.push(query.source);
-    }
-    if (query.hasErrors === 'true') {
-      clauses.push('r.error_count > 0');
-    } else if (query.hasErrors === 'false') {
-      clauses.push('r.error_count = 0');
-    }
+    const filter: Record<string, unknown> = { organization_id: orgId };
+    if (query.projectId) filter.project_id = query.projectId;
+    if (query.status) filter.status = query.status;
+    if (query.source) filter.source = query.source;
+    if (query.hasErrors === 'true') filter.error_count = { $gt: 0 };
+    else if (query.hasErrors === 'false') filter.error_count = 0;
     if (query.search) {
-      clauses.push('(r.page_url LIKE ? OR r.page_title LIKE ? OR r.session_id LIKE ?)');
-      const like = `%${query.search}%`;
-      params.push(like, like, like);
+      const re = new RegExp(escapeRegex(query.search), 'i');
+      filter.$or = [{ page_url: { $regex: re } }, { page_title: { $regex: re } }, { session_id: { $regex: re } }];
     }
 
-    const where = clauses.join(' AND ');
-    const total = Number(
-      (db.prepare(`SELECT COUNT(*) as c FROM recordings r WHERE ${where}`).get(...params) as { c: number }).c
-    );
     const offset = (query.page - 1) * query.limit;
-
-    const rows = db
-      .prepare(
-        `SELECT r.*, p.name as project_name
-         FROM recordings r
-         JOIN projects p ON p.id = r.project_id
-         WHERE ${where}
-         ORDER BY r.created_at DESC
-         LIMIT ? OFFSET ?`
-      )
-      .all(...params, query.limit, offset) as Array<Record<string, unknown>>;
+    const [total, rows, projects] = await Promise.all([
+      db.collection('recordings').countDocuments(filter),
+      db
+        .collection('recordings')
+        .find(filter)
+        .sort({ created_at: -1 })
+        .skip(offset)
+        .limit(query.limit)
+        .toArray() as Promise<Array<Record<string, unknown>>>,
+      db.collection('projects').find({ organization_id: orgId }).toArray() as Promise<Array<{ id: string; name: string }>>,
+    ]);
+    const projectMap = new Map(projects.map((p) => [p.id, p.name]));
 
     return ok(reply, {
       items: rows.map((r) => ({
         id: r.id,
         sessionId: r.session_id,
         projectId: r.project_id,
-        projectName: r.project_name,
+        projectName: projectMap.get(String(r.project_id)) ?? 'Project',
         status: r.status,
         source: r.source,
         pageUrl: r.page_url,
@@ -224,38 +189,32 @@ export async function recordingRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const r = db
-      .prepare(
-        `SELECT r.*, p.name as project_name
-         FROM recordings r
-         JOIN projects p ON p.id = r.project_id
-         WHERE r.id = ? AND r.organization_id = ?`
-      )
-      .get(recordingId, orgId) as Record<string, unknown> | undefined;
+    const r = (await db.collection('recordings').findOne({
+      id: recordingId,
+      organization_id: orgId,
+    })) as Record<string, unknown> | null;
 
     if (!r) throw Errors.notFound('Recording not found');
 
-    const errors = db
-      .prepare(
-        `SELECT id, fingerprint, level, message, stack, url, timestamp_ms, created_at
-         FROM error_events WHERE recording_id = ? AND organization_id = ?
-         ORDER BY timestamp_ms ASC`
-      )
-      .all(recordingId, orgId) as Array<Record<string, unknown>>;
-
-    const bugs = db
-      .prepare(
-        `SELECT id, title, severity, status, created_at
-         FROM bug_reports WHERE recording_id = ? AND organization_id = ?
-         ORDER BY created_at DESC`
-      )
-      .all(recordingId, orgId) as Array<Record<string, unknown>>;
+    const [project, errors, bugs] = await Promise.all([
+      db.collection('projects').findOne({ id: String(r.project_id) }) as Promise<{ name: string } | null>,
+      db
+        .collection('error_events')
+        .find({ recording_id: recordingId, organization_id: orgId })
+        .sort({ timestamp_ms: 1 })
+        .toArray() as Promise<Array<Record<string, unknown>>>,
+      db
+        .collection('bug_reports')
+        .find({ recording_id: recordingId, organization_id: orgId })
+        .sort({ created_at: -1 })
+        .toArray() as Promise<Array<Record<string, unknown>>>,
+    ]);
 
     return ok(reply, {
       id: r.id,
       sessionId: r.session_id,
       projectId: r.project_id,
-      projectName: r.project_name,
+      projectName: project?.name ?? 'Project',
       status: r.status,
       source: r.source,
       pageUrl: r.page_url,
@@ -299,31 +258,29 @@ export async function recordingRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const rec = db
-      .prepare(`SELECT id, started_at FROM recordings WHERE id = ? AND organization_id = ?`)
-      .get(recordingId, orgId) as { id: string; started_at: number } | undefined;
+    const rec = (await db.collection('recordings').findOne({
+      id: recordingId,
+      organization_id: orgId,
+    })) as { id: string; started_at: number } | null;
     if (!rec) throw Errors.notFound('Recording not found');
 
-    const events = db
-      .prepare(
-        `SELECT event_id, type, timestamp_ms, url, level, message, selector, x, y, payload_json
-         FROM recording_events
-         WHERE recording_id = ? AND organization_id = ?
-         ORDER BY timestamp_ms ASC
-         LIMIT 2000`
-      )
-      .all(recordingId, orgId) as Array<{
-        event_id: string;
-        type: string;
-        timestamp_ms: number;
-        url: string | null;
-        level: string | null;
-        message: string | null;
-        selector: string | null;
-        x: number | null;
-        y: number | null;
-        payload_json: string | null;
-      }>;
+    const events = (await db
+      .collection('recording_events')
+      .find({ recording_id: recordingId, organization_id: orgId })
+      .sort({ timestamp_ms: 1 })
+      .limit(2000)
+      .toArray()) as Array<{
+      event_id: string;
+      type: string;
+      timestamp_ms: number;
+      url: string | null;
+      level: string | null;
+      message: string | null;
+      selector: string | null;
+      x: number | null;
+      y: number | null;
+      payload_json: string | null;
+    }>;
 
     return ok(reply, {
       recordingId,
@@ -349,20 +306,25 @@ export async function recordingRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const batches = db
-      .prepare(`SELECT object_key FROM recording_batches WHERE recording_id = ? AND organization_id = ?`)
-      .all(recordingId, orgId) as Array<{ object_key: string }>;
+    const batches = (await db
+      .collection('recording_batches')
+      .find({ recording_id: recordingId, organization_id: orgId })
+      .toArray()) as Array<{ object_key: string }>;
 
-    const res = db
-      .prepare(`DELETE FROM recordings WHERE id = ? AND organization_id = ?`)
-      .run(recordingId, orgId);
-    if (res.changes === 0) throw Errors.notFound('Recording not found');
+    const res = await db.collection('recordings').deleteOne({ id: recordingId, organization_id: orgId });
+    if (res.deletedCount === 0) throw Errors.notFound('Recording not found');
+
+    await Promise.all([
+      db.collection('recording_batches').deleteMany({ recording_id: recordingId, organization_id: orgId }),
+      db.collection('recording_events').deleteMany({ recording_id: recordingId, organization_id: orgId }),
+      db.collection('error_events').deleteMany({ recording_id: recordingId, organization_id: orgId }),
+    ]);
 
     for (const b of batches) {
       await objectStorage.deleteObject(b.object_key);
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       organizationId: orgId,
       actorId: request.authUser!.id,
       action: 'recording.deleted',

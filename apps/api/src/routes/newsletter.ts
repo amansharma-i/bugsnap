@@ -25,22 +25,26 @@ export async function newsletterRoutes(app: FastifyInstance): Promise<void> {
 
     const db = getDb();
     const ts = nowIso();
-    const existing = db
-      .prepare(`SELECT id, status, unsubscribe_token FROM newsletter_subscribers WHERE email = ?`)
-      .get(input.email) as
-      | { id: string; status: string; unsubscribe_token: string }
-      | undefined;
+    const existing = (await db.collection('newsletter_subscribers').findOne({
+      email: input.email,
+    })) as { id: string; status: string; unsubscribe_token: string } | null;
 
-    let unsubToken = existing?.unsubscribe_token ?? generateOpaqueToken(24);
+    const unsubToken = existing?.unsubscribe_token ?? generateOpaqueToken(24);
     if (existing) {
-      db.prepare(
-        `UPDATE newsletter_subscribers SET status = 'subscribed', consent_at = ?, unsubscribed_at = NULL WHERE id = ?`
-      ).run(ts, existing.id);
+      await db.collection('newsletter_subscribers').updateOne(
+        { id: existing.id },
+        { $set: { status: 'subscribed', consent_at: ts, unsubscribed_at: null } }
+      );
     } else {
-      db.prepare(
-        `INSERT INTO newsletter_subscribers (id, email, status, unsubscribe_token, consent_at, created_at)
-         VALUES (?, ?, 'subscribed', ?, ?, ?)`
-      ).run(newId('sub'), input.email, unsubToken, ts, ts);
+      await db.collection('newsletter_subscribers').insertOne({
+        id: newId('sub'),
+        email: input.email,
+        status: 'subscribed',
+        unsubscribe_token: unsubToken,
+        consent_at: ts,
+        unsubscribed_at: null,
+        created_at: ts,
+      });
     }
 
     const mail = await sendNewsletterWelcomeEmail(input.email, unsubToken);
@@ -74,9 +78,10 @@ export async function newsletterRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const db = getDb();
-    db.prepare(
-      `UPDATE newsletter_subscribers SET status = 'unsubscribed', unsubscribed_at = ? WHERE unsubscribe_token = ?`
-    ).run(nowIso(), token);
+    await db.collection('newsletter_subscribers').updateOne(
+      { unsubscribe_token: token },
+      { $set: { status: 'unsubscribed', unsubscribed_at: nowIso() } }
+    );
 
     return reply.status(200).type('text/html').send(
       renderNeomorphicEmail({

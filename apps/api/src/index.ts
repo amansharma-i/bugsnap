@@ -1,11 +1,11 @@
 import { config } from './config.js';
-import { closeDb, getDb } from './db/database.js';
+import { closeDb, connectDatabase } from './db/database.js';
 import { logger } from './logger.js';
 import { buildServer } from './server.js';
 import { IngestionWorker } from './services/worker.js';
 
 async function main() {
-  const db = getDb();
+  const db = await connectDatabase();
   const worker = new IngestionWorker(db, 400);
   const app = await buildServer();
 
@@ -15,7 +15,7 @@ async function main() {
     logger.info('Shutting down gracefully', { signal });
     worker.stop();
     await app.close();
-    closeDb();
+    await closeDb();
     process.exit(0);
   };
 

@@ -4,6 +4,7 @@ import {
   ERROR_CODES,
   AppError,
   Errors,
+  Role,
   getPermissionsForRole,
   loginSchema,
   mfaVerifySchema,
@@ -15,7 +16,7 @@ import {
   verifyEmailSchema,
 } from '@bugsnap/shared';
 import { config } from '../config.js';
-import { getDb, nowIso, withTransaction } from '../db/database.js';
+import { getDb, nowIso } from '../db/database.js';
 import {
   ACCESS_COOKIE,
   REFRESH_COOKIE,
@@ -79,7 +80,7 @@ function clearAuthCookies(reply: FastifyReply): void {
   reply.clearCookie(REFRESH_COOKIE, opts);
 }
 
-function issueSessionTokens(
+async function issueSessionTokens(
   userId: string,
   email: string,
   ipAddress: string,
@@ -93,11 +94,17 @@ function issueSessionTokens(
   const family = existingFamily ?? newId('fam');
   const expiresAt = new Date(Date.now() + config.refreshTokenTtlSeconds * 1000).toISOString();
 
-  db.prepare(
-    `INSERT INTO auth_sessions
-      (id, user_id, refresh_token_hash, token_family, user_agent, ip_address, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(sid, userId, refreshHash, family, (userAgent ?? '').slice(0, 300), ipAddress, expiresAt, nowIso());
+  await db.collection('auth_sessions').insertOne({
+    id: sid,
+    user_id: userId,
+    refresh_token_hash: refreshHash,
+    token_family: family,
+    user_agent: (userAgent ?? '').slice(0, 300),
+    ip_address: ipAddress,
+    expires_at: expiresAt,
+    revoked_at: null,
+    created_at: nowIso(),
+  });
 
   const accessToken = signAccessToken({ sub: userId, email, sid });
   return { sid, accessToken, refreshToken, expiresAt };
@@ -110,11 +117,11 @@ function serializeUserRow(u: {
   bio?: string | null;
   avatar_url?: string | null;
   theme_preference?: string | null;
-  sound_enabled?: number | null;
-  shortcuts_enabled?: number | null;
-  email_notifications?: number | null;
-  mfa_enabled?: number | null;
-  email_verified?: number | null;
+  sound_enabled?: number | boolean | null;
+  shortcuts_enabled?: number | boolean | null;
+  email_notifications?: number | boolean | null;
+  mfa_enabled?: number | boolean | null;
+  email_verified?: number | boolean | null;
   google_sub?: string | null;
 }) {
   return {
@@ -124,19 +131,53 @@ function serializeUserRow(u: {
     bio: u.bio ?? '',
     avatarUrl: u.avatar_url ?? '',
     themePreference: u.theme_preference ?? 'system',
-    soundEnabled: u.sound_enabled !== 0,
-    shortcutsEnabled: u.shortcuts_enabled !== 0,
-    emailNotifications: u.email_notifications !== 0,
+    soundEnabled: u.sound_enabled !== 0 && u.sound_enabled !== false,
+    shortcutsEnabled: u.shortcuts_enabled !== 0 && u.shortcuts_enabled !== false,
+    emailNotifications: u.email_notifications !== 0 && u.email_notifications !== false,
     mfaEnabled: Boolean(u.mfa_enabled),
     emailVerified: Boolean(u.email_verified),
     authProvider: u.google_sub ? 'google' : 'password',
   };
 }
 
+async function loadUserOrganizations(userId: string, withPermissions = false) {
+  const db = getDb();
+  const memberships = (await db
+    .collection('memberships')
+    .find({ user_id: userId })
+    .sort({ created_at: 1 })
+    .toArray()) as Array<{ organization_id: string; role: Role }>;
+
+  const orgIds = memberships.map((m) => m.organization_id);
+  const orgs =
+    orgIds.length > 0
+      ? ((await db
+          .collection('organizations')
+          .find({ id: { $in: orgIds } })
+          .toArray()) as Array<{ id: string; name: string; slug: string; logo_url: string; is_demo: number }>)
+      : [];
+  const orgMap = new Map(orgs.map((o) => [o.id, o]));
+
+  return memberships
+    .map((m) => {
+      const o = orgMap.get(m.organization_id);
+      if (!o) return null;
+      return {
+        id: o.id,
+        name: o.name,
+        slug: o.slug,
+        logoUrl: o.logo_url || '',
+        role: m.role,
+        isDemo: Boolean(o.is_demo),
+        ...(withPermissions ? { permissions: getPermissionsForRole(m.role) } : {}),
+      };
+    })
+    .filter(Boolean);
+}
+
 export async function authRoutes(app: FastifyInstance): Promise<void> {
   const authLimiter = createRateLimiter('auth', config.rateLimitAuthMax);
 
-  // Public auth provider metadata (never leaks secrets)
   app.get('/api/v1/auth/providers', async (_request, reply) => {
     return ok(reply, {
       googleEnabled: Boolean(config.googleClientId && config.googleClientSecret),
@@ -153,7 +194,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const db = getDb();
-    const existing = db.prepare(`SELECT id FROM users WHERE email = ?`).get(input.email);
+    const existing = await db.collection('users').findOne({ email: input.email });
     if (existing) {
       throw Errors.conflict('An account with this email already exists');
     }
@@ -164,47 +205,70 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     const memId = newId('mem');
     const orgName = input.organizationName ?? `${input.name}'s Workspace`;
     const baseSlug = slugify(orgName);
-    const slugTaken = db.prepare(`SELECT id FROM organizations WHERE slug = ?`).get(baseSlug);
+    const slugTaken = await db.collection('organizations').findOne({ slug: baseSlug });
     const orgSlug = slugTaken ? `${baseSlug}-${userId.slice(-4).toLowerCase()}` : baseSlug;
     const ts = nowIso();
     const verificationCode = String(crypto.randomInt(100000, 1000000));
     const codeExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
 
-    withTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO users (id, email, name, password_hash, bio, theme_preference, sound_enabled, shortcuts_enabled, email_notifications, mfa_enabled, email_verified, is_demo, created_at, updated_at)
-         VALUES (?, ?, ?, ?, '', 'system', 1, 1, 1, 0, 0, 0, ?, ?)`
-      ).run(userId, input.email, input.name, passwordHash, ts, ts);
-
-      db.prepare(
-        `INSERT INTO email_verifications (id, user_id, code_hash, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(newId('evf'), userId, hashOpaqueToken(verificationCode), codeExpiresAt, ts);
-
-      db.prepare(
-        `INSERT INTO organizations (id, name, slug, is_demo, created_at, updated_at)
-         VALUES (?, ?, ?, 0, ?, ?)`
-      ).run(orgId, orgName, orgSlug, ts, ts);
-
-      db.prepare(
-        `INSERT INTO memberships (id, organization_id, user_id, role, created_at)
-         VALUES (?, ?, ?, 'owner', ?)`
-      ).run(memId, orgId, userId, ts);
-
-      writeAuditLog(db, {
-        organizationId: orgId,
-        actorId: userId,
-        action: 'auth.register',
-        resourceType: 'user',
-        resourceId: userId,
-        ipAddress: request.ip,
-      });
+    await db.collection('users').insertOne({
+      id: userId,
+      email: input.email,
+      name: input.name,
+      password_hash: passwordHash,
+      bio: '',
+      avatar_url: null,
+      theme_preference: 'system',
+      sound_enabled: 1,
+      shortcuts_enabled: 1,
+      email_notifications: 1,
+      mfa_enabled: 0,
+      mfa_secret_enc: null,
+      email_verified: 0,
+      is_demo: 0,
+      created_at: ts,
+      updated_at: ts,
     });
 
-    const tokens = issueSessionTokens(userId, input.email, request.ip, request.headers['user-agent']);
+    await db.collection('email_verifications').insertOne({
+      id: newId('evf'),
+      user_id: userId,
+      code_hash: hashOpaqueToken(verificationCode),
+      expires_at: codeExpiresAt,
+      used_at: null,
+      created_at: ts,
+    });
+
+    await db.collection('organizations').insertOne({
+      id: orgId,
+      name: orgName,
+      slug: orgSlug,
+      logo_url: '',
+      is_demo: 0,
+      created_at: ts,
+      updated_at: ts,
+    });
+
+    await db.collection('memberships').insertOne({
+      id: memId,
+      organization_id: orgId,
+      user_id: userId,
+      role: 'owner',
+      created_at: ts,
+    });
+
+    await writeAuditLog(db, {
+      organizationId: orgId,
+      actorId: userId,
+      action: 'auth.register',
+      resourceType: 'user',
+      resourceId: userId,
+      ipAddress: request.ip,
+    });
+
+    const tokens = await issueSessionTokens(userId, input.email, request.ip, request.headers['user-agent']);
     setAuthCookies(reply, tokens.accessToken, tokens.refreshToken);
 
-    // Fire-and-forget welcome & 6-digit verification email via Resend
     void sendWelcomeEmail(input.email, input.name);
     void sendVerificationCodeEmail({ to: input.email, name: input.name, code: verificationCode });
 
@@ -228,32 +292,25 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const db = getDb();
-    const user = db
-      .prepare(
-        `SELECT id, email, name, bio, avatar_url, theme_preference, sound_enabled, shortcuts_enabled, email_notifications, password_hash, mfa_enabled, email_verified, google_sub, mfa_secret_enc
-         FROM users WHERE email = ?`
-      )
-      .get(input.email) as
-      | {
-          id: string;
-          email: string;
-          name: string;
-          bio: string;
-          avatar_url: string | null;
-          theme_preference: string;
-          sound_enabled: number;
-          shortcuts_enabled: number;
-          email_notifications: number;
-          password_hash: string;
-          mfa_enabled: number;
-          email_verified: number;
-          google_sub: string | null;
-          mfa_secret_enc: string | null;
-        }
-      | undefined;
+    const user = (await db.collection('users').findOne({ email: input.email })) as {
+      id: string;
+      email: string;
+      name: string;
+      bio: string;
+      avatar_url: string | null;
+      theme_preference: string;
+      sound_enabled: number;
+      shortcuts_enabled: number;
+      email_notifications: number;
+      password_hash: string;
+      mfa_enabled: number;
+      email_verified: number;
+      google_sub?: string | null;
+      mfa_secret_enc: string | null;
+    } | null;
 
     if (user?.google_sub) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actorId: user.id,
         action: 'auth.login_blocked_google_account',
         resourceType: 'user',
@@ -269,7 +326,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (!user || !(await verifyPassword(input.password, user.password_hash))) {
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         action: 'auth.login_failed',
         resourceType: 'user',
         ipAddress: request.ip,
@@ -287,21 +344,12 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       }
     }
 
-    const memberships = db
-      .prepare(
-        `SELECT o.id, o.name, o.slug, o.logo_url, o.is_demo, m.role
-         FROM memberships m
-         JOIN organizations o ON o.id = m.organization_id
-         WHERE m.user_id = ?
-         ORDER BY m.created_at ASC`
-      )
-      .all(user.id) as Array<{ id: string; name: string; slug: string; logo_url: string; is_demo: number; role: string }>;
-
-    const tokens = issueSessionTokens(user.id, user.email, request.ip, request.headers['user-agent']);
+    const organizations = await loadUserOrganizations(user.id);
+    const tokens = await issueSessionTokens(user.id, user.email, request.ip, request.headers['user-agent']);
     setAuthCookies(reply, tokens.accessToken, tokens.refreshToken);
 
-    writeAuditLog(db, {
-      organizationId: memberships[0]?.id ?? null,
+    await writeAuditLog(db, {
+      organizationId: (organizations[0] as { id?: string } | undefined)?.id ?? null,
       actorId: user.id,
       action: 'auth.login',
       resourceType: 'session',
@@ -312,18 +360,10 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     return ok(reply, {
       accessToken: tokens.accessToken,
       user: serializeUserRow(user),
-      organizations: memberships.map((m) => ({
-        id: m.id,
-        name: m.name,
-        slug: m.slug,
-        logoUrl: m.logo_url || '',
-        role: m.role,
-        isDemo: Boolean(m.is_demo),
-      })),
+      organizations,
     });
   });
 
-  // === Google OAuth 2.0 Consent Screen Flow ===
   app.get('/api/v1/auth/google/start', async (request, reply) => {
     const query = request.query as { next?: string };
     const safeNext = sanitizeNextPath(query.next);
@@ -368,7 +408,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     reply.clearCookie(OAUTH_NEXT_COOKIE, { path: '/' });
 
     if (query.error) {
-      return reply.redirect(`${config.siteUrl}/login?error=${encodeURIComponent('Google sign-in was cancelled.')}&next=${encodeURIComponent(safeNext)}`);
+      return reply.redirect(
+        `${config.siteUrl}/login?error=${encodeURIComponent('Google sign-in was cancelled.')}&next=${encodeURIComponent(safeNext)}`
+      );
     }
 
     if (!query.code || !query.state || !savedState) {
@@ -414,9 +456,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
       const email = profile.email.toLowerCase().trim();
       const db = getDb();
-      let user = db
-        .prepare(`SELECT id, email, name FROM users WHERE google_sub = ? OR email = ?`)
-        .get(profile.sub, email) as { id: string; email: string; name: string } | undefined;
+      let user = (await db.collection('users').findOne({
+        $or: [{ google_sub: profile.sub }, { email }],
+      })) as { id: string; email: string; name: string } | null;
 
       const ts = nowIso();
       if (!user) {
@@ -427,44 +469,67 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
         const slug = `${slugify(name)}-${userId.slice(-4).toLowerCase()}`;
         const safePic = profile.picture?.startsWith('https://') ? profile.picture.slice(0, 500) : null;
 
-        withTransaction(db, () => {
-          db.prepare(
-            `INSERT INTO users (id, email, name, password_hash, bio, avatar_url, google_sub, theme_preference, sound_enabled, shortcuts_enabled, email_notifications, mfa_enabled, email_verified, is_demo, created_at, updated_at)
-             VALUES (?, ?, ?, ?, '', ?, ?, 'system', 1, 1, 1, 0, 1, 0, ?, ?)`
-          ).run(userId, email, name, randomPwd, safePic, profile.sub!, ts, ts);
-          db.prepare(
-            `INSERT INTO organizations (id, name, slug, is_demo, created_at, updated_at)
-             VALUES (?, ?, ?, 0, ?, ?)`
-          ).run(orgId, `${name}'s Workspace`, slug, ts, ts);
-          db.prepare(
-            `INSERT INTO memberships (id, organization_id, user_id, role, created_at)
-             VALUES (?, ?, ?, 'owner', ?)`
-          ).run(newId('mem'), orgId, userId, ts);
+        await db.collection('users').insertOne({
+          id: userId,
+          email,
+          name,
+          password_hash: randomPwd,
+          bio: '',
+          avatar_url: safePic,
+          google_sub: profile.sub,
+          theme_preference: 'system',
+          sound_enabled: 1,
+          shortcuts_enabled: 1,
+          email_notifications: 1,
+          mfa_enabled: 0,
+          mfa_secret_enc: null,
+          email_verified: 1,
+          is_demo: 0,
+          created_at: ts,
+          updated_at: ts,
         });
+        await db.collection('organizations').insertOne({
+          id: orgId,
+          name: `${name}'s Workspace`,
+          slug,
+          logo_url: '',
+          is_demo: 0,
+          created_at: ts,
+          updated_at: ts,
+        });
+        await db.collection('memberships').insertOne({
+          id: newId('mem'),
+          organization_id: orgId,
+          user_id: userId,
+          role: 'owner',
+          created_at: ts,
+        });
+
         user = { id: userId, email, name };
         void sendWelcomeEmail(email, name);
       } else {
-        db.prepare(`UPDATE users SET google_sub = ?, email_verified = 1, updated_at = ? WHERE id = ?`).run(profile.sub, ts, user.id);
+        await db.collection('users').updateOne(
+          { id: user.id },
+          { $set: { google_sub: profile.sub, email_verified: 1, updated_at: ts } }
+        );
       }
 
-      const tokens = issueSessionTokens(user.id, user.email, request.ip, request.headers['user-agent']);
+      const tokens = await issueSessionTokens(user.id, user.email, request.ip, request.headers['user-agent']);
       setAuthCookies(reply, tokens.accessToken, tokens.refreshToken);
 
       const exchangeCode = generateOpaqueToken(24);
-      db.prepare(
-        `INSERT INTO oauth_exchanges (id, code_hash, user_id, session_id, access_token, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        newId('oex'),
-        hashOpaqueToken(exchangeCode),
-        user.id,
-        tokens.sid,
-        tokens.accessToken,
-        new Date(Date.now() + 60_000).toISOString(),
-        nowIso()
-      );
+      await db.collection('oauth_exchanges').insertOne({
+        id: newId('oex'),
+        code_hash: hashOpaqueToken(exchangeCode),
+        user_id: user.id,
+        session_id: tokens.sid,
+        access_token: tokens.accessToken,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        used_at: null,
+        created_at: nowIso(),
+      });
 
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actorId: user.id,
         action: 'auth.google_login',
         resourceType: 'session',
@@ -489,61 +554,24 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const db = getDb();
-    const row = db
-      .prepare(
-        `SELECT id, user_id, access_token, expires_at, used_at
-         FROM oauth_exchanges WHERE code_hash = ?`
-      )
-      .get(hashOpaqueToken(body.code)) as
-      | { id: string; user_id: string; access_token: string; expires_at: string; used_at: string | null }
-      | undefined;
+    const row = (await db.collection('oauth_exchanges').findOne({
+      code_hash: hashOpaqueToken(body.code),
+    })) as { id: string; user_id: string; access_token: string; expires_at: string; used_at: string | null } | null;
 
     if (!row || row.used_at || row.expires_at < nowIso()) {
       throw Errors.unauthorized('Google sign-in session expired. Please try again.');
     }
 
-    db.prepare(`UPDATE oauth_exchanges SET used_at = ? WHERE id = ?`).run(nowIso(), row.id);
+    await db.collection('oauth_exchanges').updateOne({ id: row.id }, { $set: { used_at: nowIso() } });
 
-    const userRow = db
-      .prepare(
-        `SELECT id, email, name, bio, avatar_url, theme_preference, sound_enabled, shortcuts_enabled, email_notifications, mfa_enabled, email_verified, google_sub
-         FROM users WHERE id = ?`
-      )
-      .get(row.user_id) as Record<string, unknown> | undefined;
+    const userRow = (await db.collection('users').findOne({ id: row.user_id })) as Record<string, unknown> | null;
+    if (!userRow) throw Errors.unauthorized('User not found');
 
-    if (!userRow) {
-      throw Errors.unauthorized('User not found');
-    }
-
-    const memberships = db
-      .prepare(
-        `SELECT o.id, o.name, o.slug, o.logo_url, o.is_demo, m.role
-         FROM memberships m
-         JOIN organizations o ON o.id = m.organization_id
-         WHERE m.user_id = ?
-         ORDER BY m.created_at ASC`
-      )
-      .all(row.user_id) as Array<{
-        id: string;
-        name: string;
-        slug: string;
-        logo_url: string;
-        is_demo: number;
-        role: 'owner' | 'admin' | 'developer' | 'viewer';
-      }>;
-
+    const organizations = await loadUserOrganizations(row.user_id, true);
     return ok(reply, {
       accessToken: row.access_token,
       user: serializeUserRow(userRow as Parameters<typeof serializeUserRow>[0]),
-      organizations: memberships.map((m) => ({
-        id: m.id,
-        name: m.name,
-        slug: m.slug,
-        logoUrl: m.logo_url || '',
-        role: m.role,
-        isDemo: Boolean(m.is_demo),
-        permissions: getPermissionsForRole(m.role),
-      })),
+      organizations,
     });
   });
 
@@ -553,23 +581,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
     const db = getDb();
     const tokenHash = hashOpaqueToken(rawRefresh);
-    const session = db
-      .prepare(
-        `SELECT s.id, s.user_id, s.token_family, s.expires_at, s.revoked_at, u.email
-         FROM auth_sessions s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.refresh_token_hash = ?`
-      )
-      .get(tokenHash) as
-      | {
-          id: string;
-          user_id: string;
-          token_family: string;
-          expires_at: string;
-          revoked_at: string | null;
-          email: string;
-        }
-      | undefined;
+    const session = (await db.collection('auth_sessions').findOne({
+      refresh_token_hash: tokenHash,
+    })) as { id: string; user_id: string; token_family: string; revoked_at: string | null; expires_at: string } | null;
 
     if (!session) {
       clearAuthCookies(reply);
@@ -577,45 +591,50 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (session.revoked_at) {
-      db.prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE token_family = ? AND revoked_at IS NULL`).run(
-        nowIso(),
-        session.token_family
+      await db.collection('auth_sessions').updateMany(
+        { token_family: session.token_family, revoked_at: null },
+        { $set: { revoked_at: nowIso() } }
       );
       clearAuthCookies(reply);
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actorId: session.user_id,
         action: 'auth.refresh_reuse_detected',
         resourceType: 'session',
         resourceId: session.id,
         ipAddress: request.ip,
       });
-      throw new AppError(ERROR_CODES.SESSION_EXPIRED, 'Session invalidated due to token reuse', 401);
+      throw Errors.unauthorized('Session reuse detected; all tokens revoked');
     }
 
     if (session.expires_at < nowIso()) {
       clearAuthCookies(reply);
-      throw new AppError(ERROR_CODES.SESSION_EXPIRED, 'Refresh token expired', 401);
+      throw Errors.unauthorized('Refresh token expired');
     }
 
-    db.prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE id = ?`).run(nowIso(), session.id);
-    const tokens = issueSessionTokens(
-      session.user_id,
-      session.email,
+    const user = (await db.collection('users').findOne({ id: session.user_id })) as { id: string; email: string } | null;
+    if (!user) throw Errors.unauthorized();
+
+    await db.collection('auth_sessions').updateOne({ id: session.id }, { $set: { revoked_at: nowIso() } });
+
+    const rotated = await issueSessionTokens(
+      user.id,
+      user.email,
       request.ip,
       request.headers['user-agent'],
       session.token_family
     );
-    setAuthCookies(reply, tokens.accessToken, tokens.refreshToken);
-    return ok(reply, { accessToken: tokens.accessToken });
+    setAuthCookies(reply, rotated.accessToken, rotated.refreshToken);
+
+    return ok(reply, { accessToken: rotated.accessToken });
   });
 
   app.post('/api/v1/auth/logout', async (request, reply) => {
-    const db = getDb();
     const rawRefresh = request.cookies?.[REFRESH_COOKIE];
     if (rawRefresh) {
-      db.prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE refresh_token_hash = ?`).run(
-        nowIso(),
-        hashOpaqueToken(rawRefresh)
+      const db = getDb();
+      await db.collection('auth_sessions').updateOne(
+        { refresh_token_hash: hashOpaqueToken(rawRefresh) },
+        { $set: { revoked_at: nowIso() } }
       );
     }
     clearAuthCookies(reply);
@@ -624,80 +643,37 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/v1/auth/me', { preHandler: requireAuth }, async (request, reply) => {
     const db = getDb();
-    const userRow = db
-      .prepare(
-        `SELECT id, email, name, bio, avatar_url, theme_preference, sound_enabled, shortcuts_enabled, email_notifications, mfa_enabled, email_verified, google_sub
-         FROM users WHERE id = ?`
-      )
-      .get(request.authUser!.id) as Record<string, unknown>;
-
-    const memberships = db
-      .prepare(
-        `SELECT o.id, o.name, o.slug, o.logo_url, o.is_demo, m.role
-         FROM memberships m
-         JOIN organizations o ON o.id = m.organization_id
-         WHERE m.user_id = ?
-         ORDER BY m.created_at ASC`
-      )
-      .all(request.authUser!.id) as Array<{
-        id: string;
-        name: string;
-        slug: string;
-        logo_url: string;
-        is_demo: number;
-        role: 'owner' | 'admin' | 'developer' | 'viewer';
-      }>;
+    const userRow = (await db.collection('users').findOne({ id: request.authUser!.id })) as Record<string, unknown>;
+    const organizations = await loadUserOrganizations(request.authUser!.id, true);
 
     return ok(reply, {
       user: serializeUserRow(userRow as Parameters<typeof serializeUserRow>[0]),
-      organizations: memberships.map((m) => ({
-        id: m.id,
-        name: m.name,
-        slug: m.slug,
-        logoUrl: m.logo_url || '',
-        role: m.role,
-        isDemo: Boolean(m.is_demo),
-        permissions: getPermissionsForRole(m.role),
-      })),
+      organizations,
     });
   });
 
   app.patch('/api/v1/auth/profile', { preHandler: requireAuth }, async (request, reply) => {
     const input = updateProfileSchema.parse(request.body);
     const db = getDb();
-    const sets: string[] = [];
-    const params: Array<string | number | null> = [];
+    const updateFields: Record<string, unknown> = {};
 
-    if (input.name !== undefined) { sets.push('name = ?'); params.push(input.name); }
-    if (input.bio !== undefined) { sets.push('bio = ?'); params.push(input.bio); }
-    if (input.avatarUrl !== undefined) { sets.push('avatar_url = ?'); params.push(input.avatarUrl || null); }
-    if (input.themePreference !== undefined) { sets.push('theme_preference = ?'); params.push(input.themePreference); }
-    if (input.soundEnabled !== undefined) { sets.push('sound_enabled = ?'); params.push(input.soundEnabled ? 1 : 0); }
-    if (input.shortcutsEnabled !== undefined) { sets.push('shortcuts_enabled = ?'); params.push(input.shortcutsEnabled ? 1 : 0); }
-    if (input.emailNotifications !== undefined) { sets.push('email_notifications = ?'); params.push(input.emailNotifications ? 1 : 0); }
+    if (input.name !== undefined) updateFields.name = input.name;
+    if (input.bio !== undefined) updateFields.bio = input.bio;
+    if (input.avatarUrl !== undefined) updateFields.avatar_url = input.avatarUrl || null;
+    if (input.themePreference !== undefined) updateFields.theme_preference = input.themePreference;
+    if (input.soundEnabled !== undefined) updateFields.sound_enabled = input.soundEnabled ? 1 : 0;
+    if (input.shortcutsEnabled !== undefined) updateFields.shortcuts_enabled = input.shortcutsEnabled ? 1 : 0;
+    if (input.emailNotifications !== undefined) updateFields.email_notifications = input.emailNotifications ? 1 : 0;
 
-    if (sets.length > 0) {
-      sets.push('updated_at = ?');
-      params.push(nowIso());
-      params.push(request.authUser!.id);
-      db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params);
-      writeAuditLog(db, {
-        actorId: request.authUser!.id,
-        action: 'profile.updated',
-        resourceType: 'user',
-        resourceId: request.authUser!.id,
-        ipAddress: request.ip,
-      });
+    if (Object.keys(updateFields).length > 0) {
+      updateFields.updated_at = nowIso();
+      await db.collection('users').updateOne({ id: request.authUser!.id }, { $set: updateFields });
     }
 
-    const updated = db
-      .prepare(
-        `SELECT id, email, name, bio, avatar_url, theme_preference, sound_enabled, shortcuts_enabled, email_notifications, mfa_enabled
-         FROM users WHERE id = ?`
-      )
-      .get(request.authUser!.id) as Record<string, unknown>;
-
-    return ok(reply, { user: serializeUserRow(updated as Parameters<typeof serializeUserRow>[0]) });
+    const updated = (await db.collection('users').findOne({ id: request.authUser!.id })) as Record<string, unknown>;
+    return ok(reply, {
+      user: serializeUserRow(updated as Parameters<typeof serializeUserRow>[0]),
+    });
   });
 
   app.post(
@@ -717,15 +693,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       };
       const ext = extMap[input.mimeType] ?? 'png';
       const fileId = `${request.authUser!.id}-${Date.now()}.${ext}`;
-      const objectKey = `avatars/${fileId}`;
-      await objectStorage.putObject(objectKey, data);
+      await objectStorage.putObject(`avatars/${fileId}`, data);
 
       const avatarUrl = `/api/v1/avatars/${fileId}`;
       const db = getDb();
-      db.prepare(`UPDATE users SET avatar_url = ?, updated_at = ? WHERE id = ?`).run(
-        avatarUrl,
-        nowIso(),
-        request.authUser!.id
+      await db.collection('users').updateOne(
+        { id: request.authUser!.id },
+        { $set: { avatar_url: avatarUrl, updated_at: nowIso() } }
       );
 
       return ok(reply, { avatarUrl }, 201);
@@ -749,20 +723,19 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/api/v1/auth/sessions', { preHandler: requireAuth }, async (request, reply) => {
     const db = getDb();
-    const rows = db
-      .prepare(
-        `SELECT id, user_agent, ip_address, expires_at, revoked_at, created_at
-         FROM auth_sessions WHERE user_id = ?
-         ORDER BY created_at DESC LIMIT 20`
-      )
-      .all(request.authUser!.id) as Array<{
-        id: string;
-        user_agent: string;
-        ip_address: string;
-        expires_at: string;
-        revoked_at: string | null;
-        created_at: string;
-      }>;
+    const rows = (await db
+      .collection('auth_sessions')
+      .find({ user_id: request.authUser!.id })
+      .sort({ created_at: -1 })
+      .limit(20)
+      .toArray()) as Array<{
+      id: string;
+      user_agent: string;
+      ip_address: string;
+      expires_at: string;
+      revoked_at: string | null;
+      created_at: string;
+    }>;
     return ok(
       reply,
       rows.map((s) => ({
@@ -780,20 +753,20 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/v1/auth/sessions/:sessionId', { preHandler: requireAuth }, async (request, reply) => {
     const { sessionId } = request.params as { sessionId: string };
     const db = getDb();
-    const r = db
-      .prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE id = ? AND user_id = ?`)
-      .run(nowIso(), sessionId, request.authUser!.id);
-    if (r.changes === 0) throw Errors.notFound('Session not found');
+    const r = await db.collection('auth_sessions').updateOne(
+      { id: sessionId, user_id: request.authUser!.id },
+      { $set: { revoked_at: nowIso() } }
+    );
+    if (r.matchedCount === 0) throw Errors.notFound('Session not found');
     return ok(reply, { revoked: true });
   });
 
   app.post('/api/v1/auth/mfa/setup', { preHandler: requireAuth }, async (request, reply) => {
     const secret = generateTotpSecret();
     const db = getDb();
-    db.prepare(`UPDATE users SET mfa_secret_enc = ?, updated_at = ? WHERE id = ?`).run(
-      encryptSecret(secret),
-      nowIso(),
-      request.authUser!.id
+    await db.collection('users').updateOne(
+      { id: request.authUser!.id },
+      { $set: { mfa_secret_enc: encryptSecret(secret), updated_at: nowIso() } }
     );
     const otpauthUrl = `otpauth://totp/BugSnap:${encodeURIComponent(request.authUser!.email)}?secret=${secret}&issuer=BugSnap`;
     return ok(reply, { secret, otpauthUrl });
@@ -802,15 +775,18 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/v1/auth/mfa/enable', { preHandler: requireAuth }, async (request, reply) => {
     const { code } = mfaVerifySchema.parse(request.body);
     const db = getDb();
-    const row = db.prepare(`SELECT mfa_secret_enc FROM users WHERE id = ?`).get(request.authUser!.id) as
-      | { mfa_secret_enc: string | null }
-      | undefined;
+    const row = (await db.collection('users').findOne({ id: request.authUser!.id })) as {
+      mfa_secret_enc: string | null;
+    } | null;
     if (!row?.mfa_secret_enc) throw Errors.validation('Run MFA setup first before enabling');
     if (!verifyTotpCode(decryptSecret(row.mfa_secret_enc), code)) {
       throw new AppError(ERROR_CODES.MFA_INVALID, 'Invalid 6-digit verification code', 400);
     }
-    db.prepare(`UPDATE users SET mfa_enabled = 1, updated_at = ? WHERE id = ?`).run(nowIso(), request.authUser!.id);
-    writeAuditLog(db, {
+    await db.collection('users').updateOne(
+      { id: request.authUser!.id },
+      { $set: { mfa_enabled: 1, updated_at: nowIso() } }
+    );
+    await writeAuditLog(db, {
       actorId: request.authUser!.id,
       action: 'auth.mfa_enabled',
       resourceType: 'user',
@@ -823,16 +799,17 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/v1/auth/mfa/disable', { preHandler: requireAuth }, async (request, reply) => {
     const { code } = mfaVerifySchema.parse(request.body);
     const db = getDb();
-    const row = db.prepare(`SELECT mfa_secret_enc, mfa_enabled FROM users WHERE id = ?`).get(request.authUser!.id) as
-      | { mfa_secret_enc: string | null; mfa_enabled: number }
-      | undefined;
+    const row = (await db.collection('users').findOne({ id: request.authUser!.id })) as {
+      mfa_secret_enc: string | null;
+      mfa_enabled: number;
+    } | null;
     if (!row?.mfa_enabled || !row.mfa_secret_enc) return ok(reply, { mfaEnabled: false });
     if (!verifyTotpCode(decryptSecret(row.mfa_secret_enc), code)) {
       throw new AppError(ERROR_CODES.MFA_INVALID, 'Invalid 6-digit verification code', 400);
     }
-    db.prepare(`UPDATE users SET mfa_enabled = 0, mfa_secret_enc = NULL, updated_at = ? WHERE id = ?`).run(
-      nowIso(),
-      request.authUser!.id
+    await db.collection('users').updateOne(
+      { id: request.authUser!.id },
+      { $set: { mfa_enabled: 0, mfa_secret_enc: null, updated_at: nowIso() } }
     );
     return ok(reply, { mfaEnabled: false });
   });
@@ -840,31 +817,27 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/v1/auth/verify-email', { preHandler: [requireAuth, authLimiter] }, async (request, reply) => {
     const { code } = verifyEmailSchema.parse(request.body);
     const db = getDb();
-    const record = db
-      .prepare(
-        `SELECT id, expires_at, used_at FROM email_verifications
-         WHERE user_id = ? AND code_hash = ?
-         ORDER BY created_at DESC LIMIT 1`
-      )
-      .get(request.authUser!.id, hashOpaqueToken(code)) as
-      | { id: string; expires_at: string; used_at: string | null }
-      | undefined;
+    const list = (await db
+      .collection('email_verifications')
+      .find({ user_id: request.authUser!.id, code_hash: hashOpaqueToken(code) })
+      .sort({ created_at: -1 })
+      .limit(1)
+      .toArray()) as Array<{ id: string; expires_at: string; used_at: string | null }>;
+    const record = list[0];
 
     if (!record || record.used_at || record.expires_at < nowIso()) {
       throw Errors.validation('Verification code is invalid or expired');
     }
 
     const ts = nowIso();
-    withTransaction(db, () => {
-      db.prepare(`UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?`).run(ts, request.authUser!.id);
-      db.prepare(`UPDATE email_verifications SET used_at = ? WHERE id = ?`).run(ts, record.id);
-      writeAuditLog(db, {
-        actorId: request.authUser!.id,
-        action: 'auth.email_verified',
-        resourceType: 'user',
-        resourceId: request.authUser!.id,
-        ipAddress: request.ip,
-      });
+    await db.collection('users').updateOne({ id: request.authUser!.id }, { $set: { email_verified: 1, updated_at: ts } });
+    await db.collection('email_verifications').updateOne({ id: record.id }, { $set: { used_at: ts } });
+    await writeAuditLog(db, {
+      actorId: request.authUser!.id,
+      action: 'auth.email_verified',
+      resourceType: 'user',
+      resourceId: request.authUser!.id,
+      ipAddress: request.ip,
     });
 
     return ok(reply, { emailVerified: true });
@@ -872,9 +845,12 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/v1/auth/verify-email/resend', { preHandler: [requireAuth, authLimiter] }, async (request, reply) => {
     const db = getDb();
-    const userRow = db
-      .prepare(`SELECT id, email, name, email_verified FROM users WHERE id = ?`)
-      .get(request.authUser!.id) as { id: string; email: string; name: string; email_verified: number } | undefined;
+    const userRow = (await db.collection('users').findOne({ id: request.authUser!.id })) as {
+      id: string;
+      email: string;
+      name: string;
+      email_verified: number;
+    } | null;
     if (!userRow) throw Errors.notFound('User not found');
     if (userRow.email_verified) {
       return ok(reply, { emailVerified: true, alreadyVerified: true });
@@ -882,10 +858,14 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
     const code = String(crypto.randomInt(100000, 1000000));
     const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
-    db.prepare(
-      `INSERT INTO email_verifications (id, user_id, code_hash, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(newId('evf'), userRow.id, hashOpaqueToken(code), expiresAt, nowIso());
+    await db.collection('email_verifications').insertOne({
+      id: newId('evf'),
+      user_id: userRow.id,
+      code_hash: hashOpaqueToken(code),
+      expires_at: expiresAt,
+      used_at: null,
+      created_at: nowIso(),
+    });
 
     const emailRes = await sendVerificationCodeEmail({ to: userRow.email, name: userRow.name, code });
     return ok(reply, {
@@ -902,21 +882,28 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const db = getDb();
-    const user = db.prepare(`SELECT id, email, name, google_sub FROM users WHERE email = ?`).get(email) as
-      | { id: string; email: string; name: string; google_sub: string | null }
-      | undefined;
+    const user = (await db.collection('users').findOne({ email })) as {
+      id: string;
+      email: string;
+      name: string;
+      google_sub?: string | null;
+    } | null;
 
     let devResetToken: string | undefined;
     if (user && !user.google_sub) {
       const token = generateOpaqueToken(32);
-      db.prepare(
-        `INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(newId('pwr'), user.id, hashOpaqueToken(token), new Date(Date.now() + 30 * 60_000).toISOString(), nowIso());
+      await db.collection('password_resets').insertOne({
+        id: newId('pwr'),
+        user_id: user.id,
+        token_hash: hashOpaqueToken(token),
+        expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+        used_at: null,
+        created_at: nowIso(),
+      });
 
       const resetUrl = `${config.siteUrl}/reset-password?token=${encodeURIComponent(token)}`;
       void sendPasswordResetEmail({ to: user.email, name: user.name, resetUrl });
-      writeAuditLog(db, {
+      await writeAuditLog(db, {
         actorId: user.id,
         action: 'auth.password_reset_requested',
         resourceType: 'user',
@@ -935,20 +922,21 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/v1/auth/password-reset/confirm', { preHandler: authLimiter }, async (request, reply) => {
     const { token, newPassword } = passwordResetConfirmSchema.parse(request.body);
     const db = getDb();
-    const reset = db
-      .prepare(`SELECT id, user_id, expires_at, used_at FROM password_resets WHERE token_hash = ?`)
-      .get(hashOpaqueToken(token)) as
-      | { id: string; user_id: string; expires_at: string; used_at: string | null }
-      | undefined;
+    const reset = (await db.collection('password_resets').findOne({
+      token_hash: hashOpaqueToken(token),
+    })) as { id: string; user_id: string; expires_at: string; used_at: string | null } | null;
+
     if (!reset || reset.used_at || reset.expires_at < nowIso()) {
       throw Errors.validation('Reset token is invalid or expired');
     }
     const newHash = await hashPassword(newPassword);
-    withTransaction(db, () => {
-      db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(newHash, nowIso(), reset.user_id);
-      db.prepare(`UPDATE password_resets SET used_at = ? WHERE id = ?`).run(nowIso(), reset.id);
-      db.prepare(`UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(nowIso(), reset.user_id);
-    });
+    const ts = nowIso();
+    await db.collection('users').updateOne({ id: reset.user_id }, { $set: { password_hash: newHash, updated_at: ts } });
+    await db.collection('password_resets').updateOne({ id: reset.id }, { $set: { used_at: ts } });
+    await db.collection('auth_sessions').updateMany(
+      { user_id: reset.user_id, revoked_at: null },
+      { $set: { revoked_at: ts } }
+    );
     return ok(reply, { updated: true });
   });
 }

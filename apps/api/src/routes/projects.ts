@@ -7,7 +7,7 @@ import {
   normalizeOrigin,
   updateProjectSchema,
 } from '@bugsnap/shared';
-import { getDb, nowIso, withTransaction } from '../db/database.js';
+import { getDb, nowIso } from '../db/database.js';
 import { requirePermission } from '../middleware/auth.js';
 import { ok } from '../middleware/errorHandler.js';
 import { writeAuditLog } from '../services/audit.js';
@@ -21,50 +21,49 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/v1/projects', { preHandler: requirePermission('projects:read') }, async (request, reply) => {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
-    const rows = db
-      .prepare(
-        `SELECT p.*,
-                (SELECT COUNT(*) FROM recordings r WHERE r.project_id = p.id) as recording_count,
-                (SELECT COUNT(*) FROM error_events e WHERE e.project_id = p.id) as error_count,
-                (SELECT COUNT(*) FROM websites w WHERE w.project_id = p.id) as website_count
-         FROM projects p
-         WHERE p.organization_id = ?
-         ORDER BY p.created_at DESC`
-      )
-      .all(orgId) as Array<{
-        id: string;
-        name: string;
-        slug: string;
-        description: string;
-        retention_days: number;
-        sampling_rate: number;
-        status: string;
-        is_demo: number;
-        created_at: string;
-        updated_at: string;
-        recording_count: number;
-        error_count: number;
-        website_count: number;
-      }>;
+    const projects = (await db
+      .collection('projects')
+      .find({ organization_id: orgId })
+      .sort({ created_at: -1 })
+      .toArray()) as Array<{
+      id: string;
+      name: string;
+      slug: string;
+      description: string;
+      retention_days: number;
+      sampling_rate: number;
+      status: string;
+      is_demo: number;
+      created_at: string;
+      updated_at: string;
+    }>;
 
-    return ok(
-      reply,
-      rows.map((p) => ({
-        id: p.id,
-        name: p.name,
-        slug: p.slug,
-        description: p.description,
-        retentionDays: p.retention_days,
-        samplingRate: p.sampling_rate,
-        status: p.status,
-        isDemo: Boolean(p.is_demo),
-        recordingCount: Number(p.recording_count),
-        errorCount: Number(p.error_count),
-        websiteCount: Number(p.website_count),
-        createdAt: p.created_at,
-        updatedAt: p.updated_at,
-      }))
+    const results = await Promise.all(
+      projects.map(async (p) => {
+        const [recordingCount, errorCount, websiteCount] = await Promise.all([
+          db.collection('recordings').countDocuments({ project_id: p.id }),
+          db.collection('error_events').countDocuments({ project_id: p.id }),
+          db.collection('websites').countDocuments({ project_id: p.id }),
+        ]);
+        return {
+          id: p.id,
+          name: p.name,
+          slug: p.slug,
+          description: p.description,
+          retentionDays: p.retention_days,
+          samplingRate: p.sampling_rate,
+          status: p.status,
+          isDemo: Boolean(p.is_demo),
+          recordingCount,
+          errorCount,
+          websiteCount,
+          createdAt: p.created_at,
+          updatedAt: p.updated_at,
+        };
+      })
     );
+
+    return ok(reply, results);
   });
 
   app.get('/api/v1/projects/:projectId', { preHandler: requirePermission('projects:read') }, async (request, reply) => {
@@ -72,52 +71,49 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const project = db
-      .prepare(`SELECT * FROM projects WHERE id = ? AND organization_id = ?`)
-      .get(projectId, orgId) as
-      | {
-          id: string;
-          name: string;
-          slug: string;
-          description: string;
-          retention_days: number;
-          sampling_rate: number;
-          status: string;
-          is_demo: number;
-          created_at: string;
-          updated_at: string;
-        }
-      | undefined;
+    const project = (await db.collection('projects').findOne({
+      id: projectId,
+      organization_id: orgId,
+    })) as {
+      id: string;
+      name: string;
+      slug: string;
+      description: string;
+      retention_days: number;
+      sampling_rate: number;
+      status: string;
+      is_demo: number;
+      created_at: string;
+      updated_at: string;
+    } | null;
 
     if (!project) throw Errors.notFound('Project not found');
 
-    const websites = db
-      .prepare(`SELECT id, name, origin, environment, verified, created_at FROM websites WHERE project_id = ? AND organization_id = ? ORDER BY created_at DESC`)
-      .all(projectId, orgId) as Array<{
-        id: string;
-        name: string;
-        origin: string;
-        environment: string;
-        verified: number;
-        created_at: string;
-      }>;
-
-    const apiKeys = db
-      .prepare(
-        `SELECT id, name, key_prefix, scopes, last_used_at, expires_at, revoked_at, created_at
-         FROM api_keys WHERE project_id = ? AND organization_id = ?
-         ORDER BY created_at DESC`
-      )
-      .all(projectId, orgId) as Array<{
-        id: string;
-        name: string;
-        key_prefix: string;
-        scopes: string;
-        last_used_at: string | null;
-        expires_at: string | null;
-        revoked_at: string | null;
-        created_at: string;
-      }>;
+    const [websites, apiKeys] = await Promise.all([
+      db
+        .collection('websites')
+        .find({ project_id: projectId, organization_id: orgId })
+        .sort({ created_at: -1 })
+        .toArray() as Promise<
+        Array<{ id: string; name: string; origin: string; environment: string; verified: number; created_at: string }>
+      >,
+      db
+        .collection('api_keys')
+        .find({ project_id: projectId, organization_id: orgId })
+        .sort({ created_at: -1 })
+        .toArray() as Promise<
+        Array<{
+          id: string;
+          name: string;
+          key_prefix: string;
+          scopes: string;
+          last_used_at: string | null;
+          expires_at: string | null;
+          revoked_at: string | null;
+          created_at: string;
+        }>
+      >,
+    ]);
 
     return ok(reply, {
       id: project.id,
@@ -157,47 +153,72 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const orgId = request.orgCtx!.organizationId;
     const projectId = newId('prj');
     const baseSlug = input.slug ?? slugify(input.name);
-    const taken = db
-      .prepare(`SELECT id FROM projects WHERE organization_id = ? AND slug = ?`)
-      .get(orgId, baseSlug);
+    const taken = await db.collection('projects').findOne({ organization_id: orgId, slug: baseSlug });
     const slug = taken ? `${baseSlug}-${projectId.slice(-4).toLowerCase()}` : baseSlug;
     const ts = nowIso();
     const generatedKey = generateApiKey('live');
 
-    withTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO projects (id, organization_id, name, slug, description, retention_days, sampling_rate, status, is_demo, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)`
-      ).run(projectId, orgId, input.name, slug, input.description ?? '', input.retentionDays, input.samplingRate, ts, ts);
+    await db.collection('projects').insertOne({
+      id: projectId,
+      organization_id: orgId,
+      name: input.name,
+      slug,
+      description: input.description ?? '',
+      retention_days: input.retentionDays,
+      sampling_rate: input.samplingRate,
+      status: 'active',
+      is_demo: 0,
+      created_at: ts,
+      updated_at: ts,
+    });
 
-      if (input.allowedOrigins && input.allowedOrigins.length > 0) {
-        const insertSite = db.prepare(
-          `INSERT INTO websites (id, organization_id, project_id, name, origin, environment, verified, created_at)
-           VALUES (?, ?, ?, ?, ?, 'production', 1, ?)
-           ON CONFLICT(project_id, origin) DO NOTHING`
-        );
-        for (const rawOrigin of input.allowedOrigins) {
-          const origin = normalizeOrigin(rawOrigin);
-          if (origin) {
-            insertSite.run(newId('web'), orgId, projectId, new URL(origin).hostname, origin, ts);
-          }
+    if (input.allowedOrigins && input.allowedOrigins.length > 0) {
+      for (const rawOrigin of input.allowedOrigins) {
+        const origin = normalizeOrigin(rawOrigin);
+        if (origin) {
+          await db.collection('websites').updateOne(
+            { project_id: projectId, origin },
+            {
+              $setOnInsert: {
+                id: newId('web'),
+                organization_id: orgId,
+                project_id: projectId,
+                name: new URL(origin).hostname,
+                origin,
+                environment: 'production',
+                verified: 1,
+                created_at: ts,
+              },
+            },
+            { upsert: true }
+          );
         }
       }
+    }
 
-      db.prepare(
-        `INSERT INTO api_keys (id, organization_id, project_id, name, key_prefix, key_hash, scopes, created_by, created_at)
-         VALUES (?, ?, ?, 'Default Ingestion Key', ?, ?, 'ingest', ?, ?)`
-      ).run(newId('key'), orgId, projectId, generatedKey.prefix, generatedKey.hash, request.authUser!.id, ts);
+    await db.collection('api_keys').insertOne({
+      id: newId('key'),
+      organization_id: orgId,
+      project_id: projectId,
+      name: 'Default Ingestion Key',
+      key_prefix: generatedKey.prefix,
+      key_hash: generatedKey.hash,
+      scopes: 'ingest',
+      last_used_at: null,
+      expires_at: null,
+      revoked_at: null,
+      created_by: request.authUser!.id,
+      created_at: ts,
+    });
 
-      writeAuditLog(db, {
-        organizationId: orgId,
-        actorId: request.authUser!.id,
-        action: 'project.created',
-        resourceType: 'project',
-        resourceId: projectId,
-        ipAddress: request.ip,
-        metadata: { name: input.name },
-      });
+    await writeAuditLog(db, {
+      organizationId: orgId,
+      actorId: request.authUser!.id,
+      action: 'project.created',
+      resourceType: 'project',
+      resourceId: projectId,
+      ipAddress: request.ip,
+      metadata: { name: input.name },
     });
 
     return ok(
@@ -211,7 +232,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         samplingRate: input.samplingRate,
         status: 'active',
         isDemo: false,
-        initialApiKey: generatedKey.plaintext, // Shown only once on creation
+        initialApiKey: generatedKey.plaintext,
       },
       201
     );
@@ -223,43 +244,27 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const existing = db
-      .prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`)
-      .get(projectId, orgId);
+    const existing = await db.collection('projects').findOne({ id: projectId, organization_id: orgId });
     if (!existing) throw Errors.notFound('Project not found');
 
-    const sets: string[] = [];
-    const params: Array<string | number> = [];
-    if (input.name !== undefined) {
-      sets.push('name = ?');
-      params.push(input.name);
-    }
-    if (input.description !== undefined) {
-      sets.push('description = ?');
-      params.push(input.description);
-    }
-    if (input.retentionDays !== undefined) {
-      sets.push('retention_days = ?');
-      params.push(input.retentionDays);
-    }
-    if (input.samplingRate !== undefined) {
-      sets.push('sampling_rate = ?');
-      params.push(input.samplingRate);
-    }
-    if (input.status !== undefined) {
-      sets.push('status = ?');
-      params.push(input.status);
-    }
-    if (sets.length > 0) {
-      sets.push('updated_at = ?');
-      params.push(nowIso());
-      params.push(projectId, orgId);
-      db.prepare(`UPDATE projects SET ${sets.join(', ')} WHERE id = ? AND organization_id = ?`).run(...params);
+    const updateFields: Record<string, unknown> = {};
+    if (input.name !== undefined) updateFields.name = input.name;
+    if (input.description !== undefined) updateFields.description = input.description;
+    if (input.retentionDays !== undefined) updateFields.retention_days = input.retentionDays;
+    if (input.samplingRate !== undefined) updateFields.sampling_rate = input.samplingRate;
+    if (input.status !== undefined) updateFields.status = input.status;
+
+    if (Object.keys(updateFields).length > 0) {
+      updateFields.updated_at = nowIso();
+      await db.collection('projects').updateOne(
+        { id: projectId, organization_id: orgId },
+        { $set: updateFields }
+      );
     }
 
-    const updated = db
-      .prepare(`SELECT * FROM projects WHERE id = ? AND organization_id = ?`)
-      .get(projectId, orgId) as Record<string, unknown>;
+    const updated = (await db
+      .collection('projects')
+      .findOne({ id: projectId, organization_id: orgId })) as Record<string, unknown>;
     return ok(reply, {
       id: updated.id,
       name: updated.name,
@@ -275,9 +280,15 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const { projectId } = request.params as { projectId: string };
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
-    const res = db.prepare(`DELETE FROM projects WHERE id = ? AND organization_id = ?`).run(projectId, orgId);
-    if (res.changes === 0) throw Errors.notFound('Project not found');
-    writeAuditLog(db, {
+    const res = await db.collection('projects').deleteOne({ id: projectId, organization_id: orgId });
+    if (res.deletedCount === 0) throw Errors.notFound('Project not found');
+
+    await Promise.all([
+      db.collection('websites').deleteMany({ project_id: projectId, organization_id: orgId }),
+      db.collection('api_keys').deleteMany({ project_id: projectId, organization_id: orgId }),
+    ]);
+
+    await writeAuditLog(db, {
       organizationId: orgId,
       actorId: request.authUser!.id,
       action: 'project.deleted',
@@ -296,21 +307,27 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
 
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
-    const project = db.prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`).get(projectId, orgId);
+    const project = await db.collection('projects').findOne({ id: projectId, organization_id: orgId });
     if (!project) throw Errors.notFound('Project not found');
 
     const id = newId('web');
     const ts = nowIso();
     try {
-      db.prepare(
-        `INSERT INTO websites (id, organization_id, project_id, name, origin, environment, verified, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
-      ).run(id, orgId, projectId, input.name, origin, input.environment, ts);
+      await db.collection('websites').insertOne({
+        id,
+        organization_id: orgId,
+        project_id: projectId,
+        name: input.name,
+        origin,
+        environment: input.environment,
+        verified: 1,
+        created_at: ts,
+      });
     } catch {
       throw Errors.conflict('This origin is already registered for the project');
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       organizationId: orgId,
       actorId: request.authUser!.id,
       action: 'website.added',
@@ -326,10 +343,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/v1/projects/:projectId/websites/:websiteId', { preHandler: requirePermission('projects:update') }, async (request, reply) => {
     const { projectId, websiteId } = request.params as { projectId: string; websiteId: string };
     const db = getDb();
-    const r = db
-      .prepare(`DELETE FROM websites WHERE id = ? AND project_id = ? AND organization_id = ?`)
-      .run(websiteId, projectId, request.orgCtx!.organizationId);
-    if (r.changes === 0) throw Errors.notFound('Website not found');
+    const r = await db.collection('websites').deleteOne({
+      id: websiteId,
+      project_id: projectId,
+      organization_id: request.orgCtx!.organizationId,
+    });
+    if (r.deletedCount === 0) throw Errors.notFound('Website not found');
     return ok(reply, { deleted: true });
   });
 
@@ -338,7 +357,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const input = createApiKeySchema.parse(request.body);
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
-    const project = db.prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`).get(projectId, orgId);
+    const project = await db.collection('projects').findOne({ id: projectId, organization_id: orgId });
     if (!project) throw Errors.notFound('Project not found');
 
     const generated = generateApiKey('live');
@@ -348,12 +367,22 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
       ? new Date(Date.now() + input.expiresInDays * 86400_000).toISOString()
       : null;
 
-    db.prepare(
-      `INSERT INTO api_keys (id, organization_id, project_id, name, key_prefix, key_hash, scopes, expires_at, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, orgId, projectId, input.name, generated.prefix, generated.hash, input.scopes.join(','), expiresAt, request.authUser!.id, ts);
+    await db.collection('api_keys').insertOne({
+      id,
+      organization_id: orgId,
+      project_id: projectId,
+      name: input.name,
+      key_prefix: generated.prefix,
+      key_hash: generated.hash,
+      scopes: input.scopes.join(','),
+      last_used_at: null,
+      expires_at: expiresAt,
+      revoked_at: null,
+      created_by: request.authUser!.id,
+      created_at: ts,
+    });
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       organizationId: orgId,
       actorId: request.authUser!.id,
       action: 'apikey.created',
@@ -369,7 +398,7 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
         id,
         name: input.name,
         keyPrefix: generated.prefix,
-        secretKey: generated.plaintext, // Displayed once
+        secretKey: generated.plaintext,
         scopes: input.scopes,
         expiresAt,
         createdAt: ts,
@@ -382,11 +411,12 @@ export async function projectRoutes(app: FastifyInstance): Promise<void> {
     const { projectId, keyId } = request.params as { projectId: string; keyId: string };
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
-    const r = db
-      .prepare(`UPDATE api_keys SET revoked_at = ? WHERE id = ? AND project_id = ? AND organization_id = ?`)
-      .run(nowIso(), keyId, projectId, orgId);
-    if (r.changes === 0) throw Errors.notFound('API key not found');
-    writeAuditLog(db, {
+    const r = await db.collection('api_keys').updateOne(
+      { id: keyId, project_id: projectId, organization_id: orgId },
+      { $set: { revoked_at: nowIso() } }
+    );
+    if (r.matchedCount === 0) throw Errors.notFound('API key not found');
+    await writeAuditLog(db, {
       organizationId: orgId,
       actorId: request.authUser!.id,
       action: 'apikey.revoked',

@@ -1,16 +1,15 @@
-import { getDb, nowIso, withTransaction } from './database.js';
+import { closeDb, connectDatabase, nowIso } from './database.js';
 import { writeAuditLog } from '../services/audit.js';
 import { generateApiKey, hashPassword, newId, sha256Hex } from '../services/crypto.js';
 import { objectStorage } from '../services/storage.js';
 
 async function seed() {
-  const db = getDb();
-  const existing = db.prepare(`SELECT id FROM users WHERE email = ?`).get('demo@bugsnap.dev') as
-    | { id: string }
-    | undefined;
+  const db = await connectDatabase();
+  const existing = await db.collection('users').findOne({ email: 'demo@bugsnap.dev' });
 
   if (existing) {
     console.log('Demo seed already exists (demo@bugsnap.dev). Skipping.');
+    await closeDb();
     return;
   }
 
@@ -51,7 +50,7 @@ async function seed() {
             tag: 'section',
             attrs: { class: 'card' },
             children: [
-              { tag: 'h2', text: 'Pro Team Plan — $49 / mo' },
+              { tag: 'h2', text: 'Workspace Billing Check' },
               { tag: 'p', text: 'Includes 50,000 monthly session replays and SSO.' },
               { tag: 'input', attrs: { type: 'text', name: 'coupon', placeholder: 'Promo code' }, text: 'LAUNCH20' },
               { tag: 'input', attrs: { type: 'password', name: 'card_cvc', 'data-bugsnap-mask': 'true' }, masked: true, text: '[MASKED]' },
@@ -110,217 +109,242 @@ async function seed() {
   const bat2Id = newId('bat');
   const bat3Id = newId('bat');
 
-  const buf1 = Buffer.from(JSON.stringify({ demo: true, events: rec1Events }), 'utf8');
-  const buf2 = Buffer.from(JSON.stringify({ demo: true, events: rec2Events }), 'utf8');
-  const buf3 = Buffer.from(JSON.stringify({ demo: true, events: rec3Events }), 'utf8');
+  const obj1 = await objectStorage.putObject(`batches/${orgId}/${prjWebId}/${rec1Id}/${bat1Id}.json`, Buffer.from(JSON.stringify({ demo: true, events: rec1Events }), 'utf8'));
+  const obj2 = await objectStorage.putObject(`batches/${orgId}/${prjWebId}/${rec2Id}/${bat2Id}.json`, Buffer.from(JSON.stringify({ demo: true, events: rec2Events }), 'utf8'));
+  const obj3 = await objectStorage.putObject(`batches/${orgId}/${prjDocsId}/${rec3Id}/${bat3Id}.json`, Buffer.from(JSON.stringify({ demo: true, events: rec3Events }), 'utf8'));
 
-  const obj1 = await objectStorage.putObject(`batches/${orgId}/${prjWebId}/${rec1Id}/${bat1Id}.json`, buf1);
-  const obj2 = await objectStorage.putObject(`batches/${orgId}/${prjWebId}/${rec2Id}/${bat2Id}.json`, buf2);
-  const obj3 = await objectStorage.putObject(`batches/${orgId}/${prjDocsId}/${rec3Id}/${bat3Id}.json`, buf3);
+  await db.collection('users').insertMany([
+    {
+      id: userId,
+      email: 'demo@bugsnap.dev',
+      name: 'Maya Chen',
+      password_hash: demoPasswordHash,
+      bio: '',
+      avatar_url: null,
+      theme_preference: 'system',
+      sound_enabled: 1,
+      shortcuts_enabled: 1,
+      email_notifications: 1,
+      mfa_enabled: 0,
+      mfa_secret_enc: null,
+      email_verified: 1,
+      is_demo: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+    {
+      id: devUserId,
+      email: 'alex@bugsnap.dev',
+      name: 'Alex Rivera',
+      password_hash: demoPasswordHash,
+      bio: '',
+      avatar_url: null,
+      theme_preference: 'system',
+      sound_enabled: 1,
+      shortcuts_enabled: 1,
+      email_notifications: 1,
+      mfa_enabled: 0,
+      mfa_secret_enc: null,
+      email_verified: 1,
+      is_demo: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+  ]);
 
-  withTransaction(db, () => {
-    db.prepare(
-      `INSERT INTO users (id, email, name, password_hash, mfa_enabled, is_demo, created_at, updated_at)
-       VALUES (?, 'demo@bugsnap.dev', 'Maya Chen', ?, 0, 1, ?, ?)`
-    ).run(userId, demoPasswordHash, ts, ts);
-
-    db.prepare(
-      `INSERT INTO users (id, email, name, password_hash, mfa_enabled, is_demo, created_at, updated_at)
-       VALUES (?, 'alex@bugsnap.dev', 'Alex Rivera', ?, 0, 1, ?, ?)`
-    ).run(devUserId, demoPasswordHash, ts, ts);
-
-    db.prepare(
-      `INSERT INTO organizations (id, name, slug, is_demo, created_at, updated_at)
-       VALUES (?, 'Acme Demo Workspace', 'acme-demo', 1, ?, ?)`
-    ).run(orgId, ts, ts);
-
-    db.prepare(
-      `INSERT INTO memberships (id, organization_id, user_id, role, created_at)
-       VALUES (?, ?, ?, 'owner', ?)`
-    ).run(newId('mem'), orgId, userId, ts);
-
-    db.prepare(
-      `INSERT INTO memberships (id, organization_id, user_id, role, created_at)
-       VALUES (?, ?, ?, 'developer', ?)`
-    ).run(newId('mem'), orgId, devUserId, ts);
-
-    db.prepare(
-      `INSERT INTO projects (id, organization_id, name, slug, description, retention_days, sampling_rate, status, is_demo, created_at, updated_at)
-       VALUES (?, ?, 'Acme Web App (DEMO)', 'acme-web-demo', 'Clearly labeled sample web application sessions for exploring BugSnap replay.', 30, 1.0, 'active', 1, ?, ?)`
-    ).run(prjWebId, orgId, ts, ts);
-
-    db.prepare(
-      `INSERT INTO projects (id, organization_id, name, slug, description, retention_days, sampling_rate, status, is_demo, created_at, updated_at)
-       VALUES (?, ?, 'Developer Docs (DEMO)', 'dev-docs-demo', 'Sample documentation portal sessions demonstrating clean consent-aware telemetry.', 14, 0.5, 'active', 1, ?, ?)`
-    ).run(prjDocsId, orgId, ts, ts);
-
-    db.prepare(
-      `INSERT INTO websites (id, organization_id, project_id, name, origin, environment, verified, created_at)
-       VALUES (?, ?, ?, 'Acme Web Prod', 'https://app.acme-demo.dev', 'production', 1, ?)`
-    ).run(newId('web'), orgId, prjWebId, ts);
-    db.prepare(
-      `INSERT INTO websites (id, organization_id, project_id, name, origin, environment, verified, created_at)
-       VALUES (?, ?, ?, 'Localhost Sandbox', 'http://localhost:3000', 'development', 1, ?)`
-    ).run(newId('web'), orgId, prjWebId, ts);
-    db.prepare(
-      `INSERT INTO websites (id, organization_id, project_id, name, origin, environment, verified, created_at)
-       VALUES (?, ?, ?, 'Acme Docs', 'https://docs.acme-demo.dev', 'production', 1, ?)`
-    ).run(newId('web'), orgId, prjDocsId, ts);
-
-    db.prepare(
-      `INSERT INTO api_keys (id, organization_id, project_id, name, key_prefix, key_hash, scopes, created_by, created_at)
-       VALUES (?, ?, ?, 'Demo Sandbox Key', ?, ?, 'ingest', ?, ?)`
-    ).run(newId('key'), orgId, prjWebId, webKey.prefix, webKey.hash, userId, ts);
-    db.prepare(
-      `INSERT INTO api_keys (id, organization_id, project_id, name, key_prefix, key_hash, scopes, created_by, created_at)
-       VALUES (?, ?, ?, 'Docs Sample Key', ?, ?, 'ingest', ?, ?)`
-    ).run(newId('key'), orgId, prjDocsId, docsKey.prefix, docsKey.hash, userId, ts);
-
-    const exp = new Date(now + 30 * day).toISOString();
-    const recInsert = db.prepare(
-      `INSERT INTO recordings (id, organization_id, project_id, session_id, status, source, page_url, page_title, user_agent, viewport_width, viewport_height, consent_granted, consent_policy_version, started_at, ended_at, duration_ms, event_count, error_count, tags_json, is_demo, expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'completed', 'demo', ?, ?, 'Mozilla/5.0 Chrome/131.0 BugSnap-Demo', 1280, 720, 1, '1.0', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
-    );
-
-    recInsert.run(rec1Id, orgId, prjWebId, 'sess_demo_checkout_01', 'https://app.acme-demo.dev/billing/checkout', 'Billing Checkout — Acme', now - 2 * 3600_000, now - 2 * 3600_000 + 11400, 11400, rec1Events.length, 1, '["demo","checkout","critical"]', exp, new Date(now - 2 * 3600_000).toISOString(), ts);
-    recInsert.run(rec2Id, orgId, prjWebId, 'sess_demo_webhooks_02', 'https://app.acme-demo.dev/settings/webhooks', 'Webhook Settings — Acme', now - day + 1000, now - day + 5400, 4400, rec2Events.length, 1, '["demo","webhooks"]', exp, new Date(now - day).toISOString(), ts);
-    recInsert.run(rec3Id, orgId, prjDocsId, 'sess_demo_docs_03', 'https://docs.acme-demo.dev/sdk/privacy', 'Privacy Controls — Docs', now - 2 * day + 1000, now - 2 * day + 5200, 4200, rec3Events.length, 0, '["demo","docs","clean"]', exp, new Date(now - 2 * day).toISOString(), ts);
-
-    const batInsert = db.prepare(
-      `INSERT INTO recording_batches (id, organization_id, project_id, recording_id, idempotency_key, sequence_number, object_key, sha256_digest, byte_size, event_count, status, created_at, processed_at)
-       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'processed', ?, ?)`
-    );
-    batInsert.run(bat1Id, orgId, prjWebId, rec1Id, 'demo:1:0', obj1.objectKey, obj1.sha256Digest, obj1.byteSize, rec1Events.length, ts, ts);
-    batInsert.run(bat2Id, orgId, prjWebId, rec2Id, 'demo:2:0', obj2.objectKey, obj2.sha256Digest, obj2.byteSize, rec2Events.length, ts, ts);
-    batInsert.run(bat3Id, orgId, prjDocsId, rec3Id, 'demo:3:0', obj3.objectKey, obj3.sha256Digest, obj3.byteSize, rec3Events.length, ts, ts);
-
-    const evInsert = db.prepare(
-      `INSERT INTO recording_events (id, organization_id, recording_id, batch_id, event_id, type, timestamp_ms, url, level, message, selector, x, y, payload_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    for (const [recId, batId, list] of [
-      [rec1Id, bat1Id, rec1Events],
-      [rec2Id, bat2Id, rec2Events],
-      [rec3Id, bat3Id, rec3Events],
-    ] as const) {
-      for (const e of list) {
-        const ev = e as Record<string, unknown>;
-        evInsert.run(
-          newId('rev'),
-          orgId,
-          recId,
-          batId,
-          String(ev.eventId),
-          String(ev.type),
-          Number(ev.timestamp),
-          (ev.url as string | undefined) ?? null,
-          (ev.level as string | undefined) ?? null,
-          (ev.message as string | undefined) ?? null,
-          (ev.selector as string | undefined) ?? null,
-          (ev.x as number | undefined) ?? null,
-          (ev.y as number | undefined) ?? null,
-          ev.data ? JSON.stringify(ev.data) : null
-        );
-      }
-    }
-
-    db.prepare(
-      `INSERT INTO error_events (id, organization_id, project_id, recording_id, fingerprint, level, message, stack, url, timestamp_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, 'error', ?, ?, 'https://app.acme-demo.dev/billing/checkout', ?, ?)`
-    ).run(
-      newId('err'),
-      orgId,
-      prjWebId,
-      rec1Id,
-      sha256Hex('currency-undefined').slice(0, 24),
-      "TypeError: Cannot read properties of undefined (reading 'currency')",
-      "TypeError: Cannot read properties of undefined (reading 'currency')\n    at formatInvoiceTotal (checkout.tsx:142:19)\n    at handleSubmit (checkout.tsx:88:24)",
-      now - 2 * 3600_000 + 9120,
-      new Date(now - 2 * 3600_000).toISOString()
-    );
-
-    db.prepare(
-      `INSERT INTO error_events (id, organization_id, project_id, recording_id, fingerprint, level, message, stack, url, timestamp_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, 'error', ?, ?, 'https://app.acme-demo.dev/settings/webhooks', ?, ?)`
-    ).run(
-      newId('err'),
-      orgId,
-      prjWebId,
-      rec2Id,
-      sha256Hex('webhook-timeout').slice(0, 24),
-      'WebhookPingTimeoutError: POST /api/webhooks/test exceeded 5000ms',
-      'WebhookPingTimeoutError: request aborted\n    at pingEndpoint (webhooks.ts:51:11)',
-      now - day + 5400,
-      new Date(now - day).toISOString()
-    );
-
-    const bug1Id = newId('bug');
-    const bug2Id = newId('bug');
-    db.prepare(
-      `INSERT INTO bug_reports (id, organization_id, project_id, recording_id, reporter_id, assignee_id, title, description, severity, status, reproduction_steps, expected_behavior, actual_behavior, error_timestamp_ms, tags_json, is_demo, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'critical', 'investigating', ?, ?, ?, ?, '["demo","billing","regression"]', 1, ?, ?)`
-    ).run(
-      bug1Id,
-      orgId,
-      prjWebId,
-      rec1Id,
-      userId,
-      devUserId,
-      'Checkout crashes when applying promo code without currency field',
-      'Applying LAUNCH20 before submitting subscription throws TypeError reading currency on undefined invoice summary.',
-      '1. Navigate to /billing/checkout\n2. Enter promo code LAUNCH20\n3. Click Apply Promo Code\n4. Click Confirm Subscription',
-      'Discounted invoice total renders with currency code USD and submits cleanly.',
-      'UI crashes with TypeError: Cannot read properties of undefined (reading "currency") and routes to error page.',
-      now - 2 * 3600_000 + 9120,
-      ts,
-      ts
-    );
-
-    db.prepare(
-      `INSERT INTO bug_reports (id, organization_id, project_id, recording_id, reporter_id, assignee_id, title, description, severity, status, reproduction_steps, expected_behavior, actual_behavior, error_timestamp_ms, tags_json, is_demo, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'medium', 'open', ?, ?, ?, ?, '["demo","webhooks"]', 1, ?, ?)`
-    ).run(
-      bug2Id,
-      orgId,
-      prjWebId,
-      rec2Id,
-      devUserId,
-      'Webhook test button times out silently after 5 seconds',
-      'Clicking Send Test Event raises an unhandled rejection when the target endpoint hangs past 5s.',
-      '1. Open /settings/webhooks\n2. Enter a slow endpoint URL\n3. Click Send Test Event',
-      'UI displays a clear timeout warning banner with retry option.',
-      'Promise rejects unhandled and button stays frozen.',
-      now - day + 5400,
-      ts,
-      ts
-    );
-
-    db.prepare(
-      `INSERT INTO comments (id, organization_id, bug_report_id, author_id, body, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(
-      newId('cmt'),
-      orgId,
-      bug1Id,
-      devUserId,
-      'Confirmed in the session replay at +9.1s. The coupon endpoint omits `invoice.currency` when a promo code adjusts the subtotal.',
-      ts
-    );
-
-    writeAuditLog(db, {
-      organizationId: orgId,
-      actorId: userId,
-      action: 'demo.workspace_seeded',
-      resourceType: 'organization',
-      resourceId: orgId,
-      ipAddress: '127.0.0.1',
-      metadata: { label: 'DEMO' },
-    });
+  await db.collection('organizations').insertOne({
+    id: orgId,
+    name: 'Acme Demo Workspace',
+    slug: 'acme-demo',
+    logo_url: '',
+    is_demo: 1,
+    created_at: ts,
+    updated_at: ts,
   });
 
-  console.log('Seeded DEMO workspace successfully.');
+  await db.collection('memberships').insertMany([
+    { id: newId('mem'), organization_id: orgId, user_id: userId, role: 'owner', created_at: ts },
+    { id: newId('mem'), organization_id: orgId, user_id: devUserId, role: 'developer', created_at: ts },
+  ]);
+
+  await db.collection('projects').insertMany([
+    {
+      id: prjWebId,
+      organization_id: orgId,
+      name: 'Acme Web App (DEMO)',
+      slug: 'acme-web-demo',
+      description: 'Clearly labeled sample web application sessions for exploring BugSnap replay.',
+      retention_days: 30,
+      sampling_rate: 1.0,
+      status: 'active',
+      is_demo: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+    {
+      id: prjDocsId,
+      organization_id: orgId,
+      name: 'Developer Docs (DEMO)',
+      slug: 'dev-docs-demo',
+      description: 'Sample documentation portal sessions demonstrating clean consent-aware telemetry.',
+      retention_days: 14,
+      sampling_rate: 0.5,
+      status: 'active',
+      is_demo: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+  ]);
+
+  await db.collection('websites').insertMany([
+    { id: newId('web'), organization_id: orgId, project_id: prjWebId, name: 'Acme Web Prod', origin: 'https://app.acme-demo.dev', environment: 'production', verified: 1, created_at: ts },
+    { id: newId('web'), organization_id: orgId, project_id: prjWebId, name: 'Localhost Sandbox', origin: 'http://localhost:3000', environment: 'development', verified: 1, created_at: ts },
+    { id: newId('web'), organization_id: orgId, project_id: prjDocsId, name: 'Acme Docs', origin: 'https://docs.acme-demo.dev', environment: 'production', verified: 1, created_at: ts },
+  ]);
+
+  await db.collection('api_keys').insertMany([
+    { id: newId('key'), organization_id: orgId, project_id: prjWebId, name: 'Demo Sandbox Key', key_prefix: webKey.prefix, key_hash: webKey.hash, scopes: 'ingest', last_used_at: null, expires_at: null, revoked_at: null, created_by: userId, created_at: ts },
+    { id: newId('key'), organization_id: orgId, project_id: prjDocsId, name: 'Docs Sample Key', key_prefix: docsKey.prefix, key_hash: docsKey.hash, scopes: 'ingest', last_used_at: null, expires_at: null, revoked_at: null, created_by: userId, created_at: ts },
+  ]);
+
+  const exp = new Date(now + 30 * day).toISOString();
+  await db.collection('recordings').insertMany([
+    { id: rec1Id, organization_id: orgId, project_id: prjWebId, session_id: 'sess_demo_checkout_01', status: 'completed', source: 'demo', page_url: 'https://app.acme-demo.dev/billing/checkout', page_title: 'Billing Checkout — Acme', user_agent: 'Mozilla/5.0 Chrome/131.0 BugSnap-Demo', viewport_width: 1280, viewport_height: 720, consent_granted: 1, consent_policy_version: '1.0', started_at: now - 2 * 3600_000, ended_at: now - 2 * 3600_000 + 11400, duration_ms: 11400, event_count: rec1Events.length, error_count: 1, tags_json: '["demo","checkout","critical"]', is_demo: 1, expires_at: exp, created_at: new Date(now - 2 * 3600_000).toISOString(), updated_at: ts },
+    { id: rec2Id, organization_id: orgId, project_id: prjWebId, session_id: 'sess_demo_webhooks_02', status: 'completed', source: 'demo', page_url: 'https://app.acme-demo.dev/settings/webhooks', page_title: 'Webhook Settings — Acme', user_agent: 'Mozilla/5.0 Chrome/131.0 BugSnap-Demo', viewport_width: 1280, viewport_height: 720, consent_granted: 1, consent_policy_version: '1.0', started_at: now - day + 1000, ended_at: now - day + 5400, duration_ms: 4400, event_count: rec2Events.length, error_count: 1, tags_json: '["demo","webhooks"]', is_demo: 1, expires_at: exp, created_at: new Date(now - day).toISOString(), updated_at: ts },
+    { id: rec3Id, organization_id: orgId, project_id: prjDocsId, session_id: 'sess_demo_docs_03', status: 'completed', source: 'demo', page_url: 'https://docs.acme-demo.dev/sdk/privacy', page_title: 'Privacy Controls — Docs', user_agent: 'Mozilla/5.0 Chrome/131.0 BugSnap-Demo', viewport_width: 1280, viewport_height: 720, consent_granted: 1, consent_policy_version: '1.0', started_at: now - 2 * day + 1000, ended_at: now - 2 * day + 5200, duration_ms: 4200, event_count: rec3Events.length, error_count: 0, tags_json: '["demo","docs","clean"]', is_demo: 1, expires_at: exp, created_at: new Date(now - 2 * day).toISOString(), updated_at: ts },
+  ]);
+
+  await db.collection('recording_batches').insertMany([
+    { id: bat1Id, organization_id: orgId, project_id: prjWebId, recording_id: rec1Id, idempotency_key: 'demo:1:0', sequence_number: 0, object_key: obj1.objectKey, sha256_digest: obj1.sha256Digest, byte_size: obj1.byteSize, event_count: rec1Events.length, status: 'processed', created_at: ts, processed_at: ts },
+    { id: bat2Id, organization_id: orgId, project_id: prjWebId, recording_id: rec2Id, idempotency_key: 'demo:2:0', sequence_number: 0, object_key: obj2.objectKey, sha256_digest: obj2.sha256Digest, byte_size: obj2.byteSize, event_count: rec2Events.length, status: 'processed', created_at: ts, processed_at: ts },
+    { id: bat3Id, organization_id: orgId, project_id: prjDocsId, recording_id: rec3Id, idempotency_key: 'demo:3:0', sequence_number: 0, object_key: obj3.objectKey, sha256_digest: obj3.sha256Digest, byte_size: obj3.byteSize, event_count: rec3Events.length, status: 'processed', created_at: ts, processed_at: ts },
+  ]);
+
+  const eventDocs: Array<Record<string, unknown>> = [];
+  for (const [recId, batId, list] of [
+    [rec1Id, bat1Id, rec1Events],
+    [rec2Id, bat2Id, rec2Events],
+    [rec3Id, bat3Id, rec3Events],
+  ] as const) {
+    for (const e of list) {
+      const ev = e as Record<string, unknown>;
+      eventDocs.push({
+        id: newId('rev'),
+        organization_id: orgId,
+        recording_id: recId,
+        batch_id: batId,
+        event_id: String(ev.eventId),
+        type: String(ev.type),
+        timestamp_ms: Number(ev.timestamp),
+        url: (ev.url as string | undefined) ?? null,
+        level: (ev.level as string | undefined) ?? null,
+        message: (ev.message as string | undefined) ?? null,
+        selector: (ev.selector as string | undefined) ?? null,
+        x: (ev.x as number | undefined) ?? null,
+        y: (ev.y as number | undefined) ?? null,
+        payload_json: ev.data ? JSON.stringify(ev.data) : null,
+      });
+    }
+  }
+  await db.collection('recording_events').insertMany(eventDocs);
+
+  await db.collection('error_events').insertMany([
+    {
+      id: newId('err'),
+      organization_id: orgId,
+      project_id: prjWebId,
+      recording_id: rec1Id,
+      fingerprint: sha256Hex('currency-undefined').slice(0, 24),
+      level: 'error',
+      message: "TypeError: Cannot read properties of undefined (reading 'currency')",
+      stack: "TypeError: Cannot read properties of undefined (reading 'currency')\n    at formatInvoiceTotal (checkout.tsx:142:19)\n    at handleSubmit (checkout.tsx:88:24)",
+      url: 'https://app.acme-demo.dev/billing/checkout',
+      timestamp_ms: now - 2 * 3600_000 + 9120,
+      created_at: new Date(now - 2 * 3600_000).toISOString(),
+    },
+    {
+      id: newId('err'),
+      organization_id: orgId,
+      project_id: prjWebId,
+      recording_id: rec2Id,
+      fingerprint: sha256Hex('webhook-timeout').slice(0, 24),
+      level: 'error',
+      message: 'WebhookPingTimeoutError: POST /api/webhooks/test exceeded 5000ms',
+      stack: 'WebhookPingTimeoutError: request aborted\n    at pingEndpoint (webhooks.ts:51:11)',
+      url: 'https://app.acme-demo.dev/settings/webhooks',
+      timestamp_ms: now - day + 5400,
+      created_at: new Date(now - day).toISOString(),
+    },
+  ]);
+
+  const bug1Id = newId('bug');
+  const bug2Id = newId('bug');
+  await db.collection('bug_reports').insertMany([
+    {
+      id: bug1Id,
+      organization_id: orgId,
+      project_id: prjWebId,
+      recording_id: rec1Id,
+      reporter_id: userId,
+      assignee_id: devUserId,
+      title: 'Checkout crashes when applying promo code without currency field',
+      description: 'Applying LAUNCH20 before submitting subscription throws TypeError reading currency on undefined invoice summary.',
+      severity: 'critical',
+      status: 'investigating',
+      reproduction_steps: '1. Navigate to /billing/checkout\n2. Enter promo code LAUNCH20\n3. Click Apply Promo Code\n4. Click Confirm Subscription',
+      expected_behavior: 'Discounted invoice total renders with currency code USD and submits cleanly.',
+      actual_behavior: 'UI crashes with TypeError: Cannot read properties of undefined (reading "currency") and routes to error page.',
+      error_timestamp_ms: now - 2 * 3600_000 + 9120,
+      tags_json: '["demo","billing","regression"]',
+      is_demo: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+    {
+      id: bug2Id,
+      organization_id: orgId,
+      project_id: prjWebId,
+      recording_id: rec2Id,
+      reporter_id: devUserId,
+      assignee_id: null,
+      title: 'Webhook test button times out silently after 5 seconds',
+      description: 'Clicking Send Test Event raises an unhandled rejection when the target endpoint hangs past 5s.',
+      severity: 'medium',
+      status: 'open',
+      reproduction_steps: '1. Open /settings/webhooks\n2. Enter a slow endpoint URL\n3. Click Send Test Event',
+      expected_behavior: 'UI displays a clear timeout warning banner with retry option.',
+      actual_behavior: 'Promise rejects unhandled and button stays frozen.',
+      error_timestamp_ms: now - day + 5400,
+      tags_json: '["demo","webhooks"]',
+      is_demo: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+  ]);
+
+  await db.collection('comments').insertOne({
+    id: newId('cmt'),
+    organization_id: orgId,
+    bug_report_id: bug1Id,
+    author_id: devUserId,
+    body: 'Confirmed in the session replay at +9.1s. The coupon endpoint omits `invoice.currency` when a promo code adjusts the subtotal.',
+    created_at: ts,
+  });
+
+  await writeAuditLog(db, {
+    organizationId: orgId,
+    actorId: userId,
+    action: 'demo.workspace_seeded',
+    resourceType: 'organization',
+    resourceId: orgId,
+    ipAddress: '127.0.0.1',
+    metadata: { label: 'DEMO' },
+  });
+
+  console.log('Seeded DEMO workspace in MongoDB successfully.');
   console.log('Demo credentials: demo@bugsnap.dev / BugSnapDemo123!');
   console.log('Local sandbox ingest API key (DEMO):', webKey.plaintext);
+  await closeDb();
 }
 
 seed().catch((err) => {

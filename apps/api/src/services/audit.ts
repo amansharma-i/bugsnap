@@ -12,24 +12,20 @@ export interface AuditEntry {
   metadata?: Record<string, unknown>;
 }
 
-export function writeAuditLog(db: DbInstance, entry: AuditEntry): void {
+export async function writeAuditLog(db: DbInstance, entry: AuditEntry): Promise<void> {
   try {
     const metaJson = entry.metadata ? JSON.stringify(redactObject(entry.metadata)) : '{}';
-    db.prepare(
-      `INSERT INTO audit_logs
-        (id, organization_id, actor_id, action, resource_type, resource_id, ip_address, metadata_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      newId('aud'),
-      entry.organizationId ?? null,
-      entry.actorId ?? null,
-      entry.action,
-      entry.resourceType,
-      entry.resourceId ?? null,
-      entry.ipAddress ?? null,
-      metaJson,
-      nowIso()
-    );
+    await db.collection('audit_logs').insertOne({
+      id: newId('aud'),
+      organization_id: entry.organizationId ?? null,
+      actor_id: entry.actorId ?? null,
+      action: entry.action,
+      resource_type: entry.resourceType,
+      resource_id: entry.resourceId ?? null,
+      ip_address: entry.ipAddress ?? null,
+      metadata_json: metaJson,
+      created_at: nowIso(),
+    });
   } catch {
     // Audit write failures should never expose internal errors to client
   }

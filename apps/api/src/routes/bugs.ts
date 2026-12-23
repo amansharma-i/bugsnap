@@ -22,82 +22,90 @@ const uploadAttachmentSchema = z.object({
   contentBase64: z.string().min(4).max(8 * 1024 * 1024),
 }).strict();
 
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export async function bugRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/v1/bugs', { preHandler: requirePermission('bugs:read') }, async (request, reply) => {
     const query = bugsQuerySchema.parse(request.query);
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const clauses = ['b.organization_id = ?'];
-    const params: Array<string | number> = [orgId];
-
-    if (query.projectId) {
-      clauses.push('b.project_id = ?');
-      params.push(query.projectId);
-    }
-    if (query.status) {
-      clauses.push('b.status = ?');
-      params.push(query.status);
-    }
-    if (query.severity) {
-      clauses.push('b.severity = ?');
-      params.push(query.severity);
-    }
-    if (query.assigneeId) {
-      clauses.push('b.assignee_id = ?');
-      params.push(query.assigneeId);
-    }
+    const filter: Record<string, unknown> = { organization_id: orgId };
+    if (query.projectId) filter.project_id = query.projectId;
+    if (query.status) filter.status = query.status;
+    if (query.severity) filter.severity = query.severity;
+    if (query.assigneeId) filter.assignee_id = query.assigneeId;
     if (query.search) {
-      clauses.push('(b.title LIKE ? OR b.description LIKE ?)');
-      const like = `%${query.search}%`;
-      params.push(like, like);
+      const re = new RegExp(escapeRegex(query.search), 'i');
+      filter.$or = [{ title: { $regex: re } }, { description: { $regex: re } }];
     }
 
-    const where = clauses.join(' AND ');
-    const total = Number(
-      (db.prepare(`SELECT COUNT(*) as c FROM bug_reports b WHERE ${where}`).get(...params) as { c: number }).c
-    );
     const offset = (query.page - 1) * query.limit;
+    const [total, rows, projects] = await Promise.all([
+      db.collection('bug_reports').countDocuments(filter),
+      db
+        .collection('bug_reports')
+        .find(filter)
+        .sort({ created_at: -1 })
+        .skip(offset)
+        .limit(query.limit)
+        .toArray() as Promise<Array<Record<string, unknown>>>,
+      db.collection('projects').find({ organization_id: orgId }).toArray() as Promise<Array<{ id: string; name: string }>>,
+    ]);
 
-    const rows = db
-      .prepare(
-        `SELECT b.*, p.name as project_name, rep.name as reporter_name, asg.name as assignee_name,
-                (SELECT COUNT(*) FROM comments c WHERE c.bug_report_id = b.id) as comment_count,
-                (SELECT COUNT(*) FROM attachments a WHERE a.bug_report_id = b.id) as attachment_count
-         FROM bug_reports b
-         JOIN projects p ON p.id = b.project_id
-         LEFT JOIN users rep ON rep.id = b.reporter_id
-         LEFT JOIN users asg ON asg.id = b.assignee_id
-         WHERE ${where}
-         ORDER BY b.created_at DESC
-         LIMIT ? OFFSET ?`
+    const projectMap = new Map(projects.map((p) => [p.id, p.name]));
+    const userIds = Array.from(
+      new Set(
+        rows
+          .flatMap((b) => [b.reporter_id, b.assignee_id])
+          .filter((v): v is string => typeof v === 'string')
       )
-      .all(...params, query.limit, offset) as Array<Record<string, unknown>>;
+    );
+    const users =
+      userIds.length > 0
+        ? ((await db
+            .collection('users')
+            .find({ id: { $in: userIds } })
+            .toArray()) as Array<{ id: string; name: string }>)
+        : [];
+    const userMap = new Map(users.map((u) => [u.id, u.name]));
+
+    const items = await Promise.all(
+      rows.map(async (b) => {
+        const [commentCount, attachmentCount] = await Promise.all([
+          db.collection('comments').countDocuments({ bug_report_id: String(b.id) }),
+          db.collection('attachments').countDocuments({ bug_report_id: String(b.id) }),
+        ]);
+        return {
+          id: b.id,
+          projectId: b.project_id,
+          projectName: projectMap.get(String(b.project_id)) ?? 'Project',
+          recordingId: b.recording_id,
+          title: b.title,
+          description: b.description,
+          severity: b.severity,
+          status: b.status,
+          reproductionSteps: b.reproduction_steps,
+          expectedBehavior: b.expected_behavior,
+          actualBehavior: b.actual_behavior,
+          errorTimestampMs: b.error_timestamp_ms ? Number(b.error_timestamp_ms) : null,
+          reporterName: b.reporter_id ? userMap.get(String(b.reporter_id)) ?? 'Unknown' : 'Unknown',
+          assigneeId: b.assignee_id,
+          assigneeName: b.assignee_id ? userMap.get(String(b.assignee_id)) ?? null : null,
+          commentCount,
+          attachmentCount,
+          tags: JSON.parse(String(b.tags_json || '[]')),
+          isDemo: Boolean(b.is_demo),
+          createdAt: b.created_at,
+          updatedAt: b.updated_at,
+        };
+      })
+    );
 
     return ok(reply, {
-      items: rows.map((b) => ({
-        id: b.id,
-        projectId: b.project_id,
-        projectName: b.project_name,
-        recordingId: b.recording_id,
-        title: b.title,
-        description: b.description,
-        severity: b.severity,
-        status: b.status,
-        reproductionSteps: b.reproduction_steps,
-        expectedBehavior: b.expected_behavior,
-        actualBehavior: b.actual_behavior,
-        errorTimestampMs: b.error_timestamp_ms ? Number(b.error_timestamp_ms) : null,
-        reporterName: b.reporter_name ?? 'Unknown',
-        assigneeId: b.assignee_id,
-        assigneeName: b.assignee_name ?? null,
-        commentCount: Number(b.comment_count),
-        attachmentCount: Number(b.attachment_count),
-        tags: JSON.parse(String(b.tags_json || '[]')),
-        isDemo: Boolean(b.is_demo),
-        createdAt: b.created_at,
-        updatedAt: b.updated_at,
-      })),
+      items,
       pagination: {
         page: query.page,
         limit: query.limit,
@@ -112,47 +120,49 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const b = db
-      .prepare(
-        `SELECT b.*, p.name as project_name, rep.name as reporter_name, asg.name as assignee_name
-         FROM bug_reports b
-         JOIN projects p ON p.id = b.project_id
-         LEFT JOIN users rep ON rep.id = b.reporter_id
-         LEFT JOIN users asg ON asg.id = b.assignee_id
-         WHERE b.id = ? AND b.organization_id = ?`
-      )
-      .get(bugId, orgId) as Record<string, unknown> | undefined;
+    const b = (await db.collection('bug_reports').findOne({
+      id: bugId,
+      organization_id: orgId,
+    })) as Record<string, unknown> | null;
 
     if (!b) throw Errors.notFound('Bug report not found');
 
-    const comments = db
-      .prepare(
-        `SELECT c.id, c.body, c.created_at, u.id as author_id, u.name as author_name, u.email as author_email
-         FROM comments c
-         LEFT JOIN users u ON u.id = c.author_id
-         WHERE c.bug_report_id = ? AND c.organization_id = ?
-         ORDER BY c.created_at ASC`
-      )
-      .all(bugId, orgId) as Array<Record<string, unknown>>;
+    const [project, comments, attachments] = await Promise.all([
+      db.collection('projects').findOne({ id: String(b.project_id) }) as Promise<{ name: string } | null>,
+      db
+        .collection('comments')
+        .find({ bug_report_id: bugId, organization_id: orgId })
+        .sort({ created_at: 1 })
+        .toArray() as Promise<Array<Record<string, unknown>>>,
+      db
+        .collection('attachments')
+        .find({ bug_report_id: bugId, organization_id: orgId })
+        .sort({ created_at: -1 })
+        .toArray() as Promise<
+        Array<{ id: string; filename: string; mime_type: string; byte_size: number; created_at: string }>
+      >,
+    ]);
 
-    const attachments = db
-      .prepare(
-        `SELECT id, filename, mime_type, byte_size, created_at
-         FROM attachments WHERE bug_report_id = ? AND organization_id = ?
-         ORDER BY created_at DESC`
+    const userIds = Array.from(
+      new Set(
+        [b.reporter_id, b.assignee_id, ...comments.map((c) => c.author_id)].filter(
+          (v): v is string => typeof v === 'string'
+        )
       )
-      .all(bugId, orgId) as Array<{
-        id: string;
-        filename: string;
-        mime_type: string;
-        byte_size: number;
-        created_at: string;
-      }>;
+    );
+    const users =
+      userIds.length > 0
+        ? ((await db
+            .collection('users')
+            .find({ id: { $in: userIds } })
+            .toArray()) as Array<{ id: string; name: string; email: string }>)
+        : [];
+    const userMap = new Map(users.map((u) => [u.id, u]));
 
     return ok(reply, {
       id: b.id,
       projectId: b.project_id,
-      projectName: b.project_name,
+      projectName: project?.name ?? 'Project',
       recordingId: b.recording_id,
       title: b.title,
       description: b.description,
@@ -162,21 +172,24 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
       expectedBehavior: b.expected_behavior,
       actualBehavior: b.actual_behavior,
       errorTimestampMs: b.error_timestamp_ms ? Number(b.error_timestamp_ms) : null,
-      reporterName: b.reporter_name ?? 'Unknown',
+      reporterName: b.reporter_id ? userMap.get(String(b.reporter_id))?.name ?? 'Unknown' : 'Unknown',
       assigneeId: b.assignee_id,
-      assigneeName: b.assignee_name ?? null,
+      assigneeName: b.assignee_id ? userMap.get(String(b.assignee_id))?.name ?? null : null,
       tags: JSON.parse(String(b.tags_json || '[]')),
       isDemo: Boolean(b.is_demo),
       createdAt: b.created_at,
       updatedAt: b.updated_at,
-      comments: comments.map((c) => ({
-        id: c.id,
-        body: c.body,
-        authorId: c.author_id,
-        authorName: c.author_name ?? 'Unknown',
-        authorEmail: c.author_email ?? '',
-        createdAt: c.created_at,
-      })),
+      comments: comments.map((c) => {
+        const author = c.author_id ? userMap.get(String(c.author_id)) : undefined;
+        return {
+          id: c.id,
+          body: c.body,
+          authorId: c.author_id,
+          authorName: author?.name ?? 'Unknown',
+          authorEmail: author?.email ?? '',
+          createdAt: c.created_at,
+        };
+      }),
       attachments: attachments.map((a) => {
         const signed = signDownloadToken({ attachmentId: a.id, orgId, ttlSeconds: 300 });
         return {
@@ -197,51 +210,43 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const project = db
-      .prepare(`SELECT id FROM projects WHERE id = ? AND organization_id = ?`)
-      .get(input.projectId, orgId);
+    const project = await db.collection('projects').findOne({ id: input.projectId, organization_id: orgId });
     if (!project) throw Errors.notFound('Project not found in your organization');
 
     if (input.recordingId) {
-      const rec = db
-        .prepare(`SELECT id FROM recordings WHERE id = ? AND organization_id = ?`)
-        .get(input.recordingId, orgId);
+      const rec = await db.collection('recordings').findOne({ id: input.recordingId, organization_id: orgId });
       if (!rec) throw Errors.notFound('Linked recording not found in your organization');
     }
 
     if (input.assigneeId) {
-      const member = db
-        .prepare(`SELECT id FROM memberships WHERE user_id = ? AND organization_id = ?`)
-        .get(input.assigneeId, orgId);
+      const member = await db.collection('memberships').findOne({ user_id: input.assigneeId, organization_id: orgId });
       if (!member) throw Errors.validation('Assignee must be a member of your organization');
     }
 
     const id = newId('bug');
     const ts = nowIso();
-    db.prepare(
-      `INSERT INTO bug_reports
-        (id, organization_id, project_id, recording_id, reporter_id, assignee_id, title, description, severity, status, reproduction_steps, expected_behavior, actual_behavior, error_timestamp_ms, tags_json, is_demo, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, 0, ?, ?)`
-    ).run(
+    await db.collection('bug_reports').insertOne({
       id,
-      orgId,
-      input.projectId,
-      input.recordingId ?? null,
-      request.authUser!.id,
-      input.assigneeId ?? null,
-      input.title,
-      input.description,
-      input.severity,
-      input.reproductionSteps,
-      input.expectedBehavior,
-      input.actualBehavior,
-      input.errorTimestampMs ?? null,
-      JSON.stringify(input.tags ?? []),
-      ts,
-      ts
-    );
+      organization_id: orgId,
+      project_id: input.projectId,
+      recording_id: input.recordingId ?? null,
+      reporter_id: request.authUser!.id,
+      assignee_id: input.assigneeId ?? null,
+      title: input.title,
+      description: input.description,
+      severity: input.severity,
+      status: 'open',
+      reproduction_steps: input.reproductionSteps,
+      expected_behavior: input.expectedBehavior,
+      actual_behavior: input.actualBehavior,
+      error_timestamp_ms: input.errorTimestampMs ?? null,
+      tags_json: JSON.stringify(input.tags ?? []),
+      is_demo: 0,
+      created_at: ts,
+      updated_at: ts,
+    });
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       organizationId: orgId,
       actorId: request.authUser!.id,
       action: 'bug.created',
@@ -267,36 +272,31 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const existing = db.prepare(`SELECT id FROM bug_reports WHERE id = ? AND organization_id = ?`).get(bugId, orgId);
+    const existing = await db.collection('bug_reports').findOne({ id: bugId, organization_id: orgId });
     if (!existing) throw Errors.notFound('Bug report not found');
 
     if (input.assigneeId) {
-      const member = db
-        .prepare(`SELECT id FROM memberships WHERE user_id = ? AND organization_id = ?`)
-        .get(input.assigneeId, orgId);
+      const member = await db.collection('memberships').findOne({ user_id: input.assigneeId, organization_id: orgId });
       if (!member) throw Errors.validation('Assignee must be a member of your organization');
     }
 
-    const sets: string[] = [];
-    const params: Array<string | number | null> = [];
-    if (input.title !== undefined) { sets.push('title = ?'); params.push(input.title); }
-    if (input.description !== undefined) { sets.push('description = ?'); params.push(input.description); }
-    if (input.severity !== undefined) { sets.push('severity = ?'); params.push(input.severity); }
-    if (input.status !== undefined) { sets.push('status = ?'); params.push(input.status); }
-    if (input.reproductionSteps !== undefined) { sets.push('reproduction_steps = ?'); params.push(input.reproductionSteps); }
-    if (input.expectedBehavior !== undefined) { sets.push('expected_behavior = ?'); params.push(input.expectedBehavior); }
-    if (input.actualBehavior !== undefined) { sets.push('actual_behavior = ?'); params.push(input.actualBehavior); }
-    if (input.assigneeId !== undefined) { sets.push('assignee_id = ?'); params.push(input.assigneeId); }
-    if (input.tags !== undefined) { sets.push('tags_json = ?'); params.push(JSON.stringify(input.tags)); }
+    const updateFields: Record<string, unknown> = {};
+    if (input.title !== undefined) updateFields.title = input.title;
+    if (input.description !== undefined) updateFields.description = input.description;
+    if (input.severity !== undefined) updateFields.severity = input.severity;
+    if (input.status !== undefined) updateFields.status = input.status;
+    if (input.reproductionSteps !== undefined) updateFields.reproduction_steps = input.reproductionSteps;
+    if (input.expectedBehavior !== undefined) updateFields.expected_behavior = input.expectedBehavior;
+    if (input.actualBehavior !== undefined) updateFields.actual_behavior = input.actualBehavior;
+    if (input.assigneeId !== undefined) updateFields.assignee_id = input.assigneeId;
+    if (input.tags !== undefined) updateFields.tags_json = JSON.stringify(input.tags);
 
-    if (sets.length > 0) {
-      sets.push('updated_at = ?');
-      params.push(nowIso());
-      params.push(bugId, orgId);
-      db.prepare(`UPDATE bug_reports SET ${sets.join(', ')} WHERE id = ? AND organization_id = ?`).run(...params);
+    if (Object.keys(updateFields).length > 0) {
+      updateFields.updated_at = nowIso();
+      await db.collection('bug_reports').updateOne({ id: bugId, organization_id: orgId }, { $set: updateFields });
     }
 
-    writeAuditLog(db, {
+    await writeAuditLog(db, {
       organizationId: orgId,
       actorId: request.authUser!.id,
       action: 'bug.updated',
@@ -313,12 +313,18 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
     const { bugId } = request.params as { bugId: string };
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
-    const atts = db
-      .prepare(`SELECT object_key FROM attachments WHERE bug_report_id = ? AND organization_id = ?`)
-      .all(bugId, orgId) as Array<{ object_key: string }>;
+    const atts = (await db
+      .collection('attachments')
+      .find({ bug_report_id: bugId, organization_id: orgId })
+      .toArray()) as Array<{ object_key: string }>;
 
-    const r = db.prepare(`DELETE FROM bug_reports WHERE id = ? AND organization_id = ?`).run(bugId, orgId);
-    if (r.changes === 0) throw Errors.notFound('Bug report not found');
+    const r = await db.collection('bug_reports').deleteOne({ id: bugId, organization_id: orgId });
+    if (r.deletedCount === 0) throw Errors.notFound('Bug report not found');
+
+    await Promise.all([
+      db.collection('attachments').deleteMany({ bug_report_id: bugId, organization_id: orgId }),
+      db.collection('comments').deleteMany({ bug_report_id: bugId, organization_id: orgId }),
+    ]);
 
     for (const a of atts) {
       await objectStorage.deleteObject(a.object_key);
@@ -332,15 +338,19 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
     const db = getDb();
     const orgId = request.orgCtx!.organizationId;
 
-    const bug = db.prepare(`SELECT id FROM bug_reports WHERE id = ? AND organization_id = ?`).get(bugId, orgId);
+    const bug = await db.collection('bug_reports').findOne({ id: bugId, organization_id: orgId });
     if (!bug) throw Errors.notFound('Bug report not found');
 
     const id = newId('cmt');
     const ts = nowIso();
-    db.prepare(
-      `INSERT INTO comments (id, organization_id, bug_report_id, author_id, body, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(id, orgId, bugId, request.authUser!.id, body, ts);
+    await db.collection('comments').insertOne({
+      id,
+      organization_id: orgId,
+      bug_report_id: bugId,
+      author_id: request.authUser!.id,
+      body,
+      created_at: ts,
+    });
 
     return ok(
       reply,
@@ -368,7 +378,7 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
       const db = getDb();
       const orgId = request.orgCtx!.organizationId;
 
-      const bug = db.prepare(`SELECT id FROM bug_reports WHERE id = ? AND organization_id = ?`).get(bugId, orgId);
+      const bug = await db.collection('bug_reports').findOne({ id: bugId, organization_id: orgId });
       if (!bug) throw Errors.notFound('Bug report not found');
 
       const data = Buffer.from(input.contentBase64, 'base64');
@@ -383,11 +393,18 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
       const stored = await objectStorage.putObject(objectKey, data);
       const ts = nowIso();
 
-      db.prepare(
-        `INSERT INTO attachments
-          (id, organization_id, bug_report_id, uploaded_by, filename, mime_type, byte_size, object_key, sha256_digest, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(id, orgId, bugId, request.authUser!.id, input.filename, input.mimeType, stored.byteSize, stored.objectKey, stored.sha256Digest, ts);
+      await db.collection('attachments').insertOne({
+        id,
+        organization_id: orgId,
+        bug_report_id: bugId,
+        uploaded_by: request.authUser!.id,
+        filename: input.filename,
+        mime_type: input.mimeType,
+        byte_size: stored.byteSize,
+        object_key: stored.objectKey,
+        sha256_digest: stored.sha256Digest,
+        created_at: ts,
+      });
 
       const signed = signDownloadToken({ attachmentId: id, orgId, ttlSeconds: 300 });
       return ok(
@@ -406,7 +423,6 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
     }
   );
 
-  // Short-lived HMAC-signed attachment download endpoint (safe headers, no inline script execution)
   app.get('/api/v1/attachments/:attachmentId/download', async (request, reply) => {
     const { attachmentId } = request.params as { attachmentId: string };
     const { token } = request.query as { token?: string };
@@ -418,11 +434,10 @@ export async function bugRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const db = getDb();
-    const row = db
-      .prepare(`SELECT filename, mime_type, object_key FROM attachments WHERE id = ? AND organization_id = ?`)
-      .get(attachmentId, verified.orgId) as
-      | { filename: string; mime_type: string; object_key: string }
-      | undefined;
+    const row = (await db.collection('attachments').findOne({
+      id: attachmentId,
+      organization_id: verified.orgId,
+    })) as { filename: string; mime_type: string; object_key: string } | null;
 
     if (!row) throw Errors.notFound('Attachment not found');
 

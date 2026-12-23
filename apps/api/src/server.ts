@@ -125,7 +125,7 @@ export async function buildServer(): Promise<FastifyInstance> {
   await app.register(newsletterRoutes);
 
   // Authenticated WebSocket endpoint for live dashboard updates
-  app.get('/ws/live', { websocket: true }, (socket, request) => {
+  app.get('/ws/live', { websocket: true }, async (socket, request) => {
     const query = request.query as { token?: string; orgId?: string };
     const token = query.token ?? request.cookies?.bugsnap_at;
     if (!token) {
@@ -138,20 +138,29 @@ export async function buildServer(): Promise<FastifyInstance> {
       return;
     }
     const db = getDb();
-    const session = db
-      .prepare(`SELECT id FROM auth_sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?`)
-      .get(payload.sid, payload.sub, nowIso());
+    const session = (await db.collection('auth_sessions').findOne({
+      id: payload.sid,
+      user_id: payload.sub,
+      revoked_at: null,
+      expires_at: { $gt: nowIso() },
+    })) as { id: string } | null;
     if (!session) {
       socket.close(4001, 'Session expired');
       return;
     }
     const membership = query.orgId
-      ? (db
-          .prepare(`SELECT organization_id FROM memberships WHERE user_id = ? AND organization_id = ?`)
-          .get(payload.sub, query.orgId) as { organization_id: string } | undefined)
-      : (db
-          .prepare(`SELECT organization_id FROM memberships WHERE user_id = ? ORDER BY created_at ASC LIMIT 1`)
-          .get(payload.sub) as { organization_id: string } | undefined);
+      ? ((await db.collection('memberships').findOne({
+          user_id: payload.sub,
+          organization_id: query.orgId,
+        })) as { organization_id: string } | null)
+      : ((
+          await db
+            .collection('memberships')
+            .find({ user_id: payload.sub })
+            .sort({ created_at: 1 })
+            .limit(1)
+            .toArray()
+        )[0] as { organization_id: string } | undefined);
     if (!membership) {
       socket.close(4003, 'Forbidden');
       return;

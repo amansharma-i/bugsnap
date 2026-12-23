@@ -4,7 +4,7 @@ import {
   redactText,
   sanitizeUrlForTelemetry,
 } from '@bugsnap/shared';
-import { DbInstance, nowIso, withTransaction } from '../db/database.js';
+import { DbInstance, nowIso } from '../db/database.js';
 import { logger } from '../logger.js';
 import { newId, sha256Hex } from './crypto.js';
 import { claimNextJob, markJobDone, markJobFailed } from './queue.js';
@@ -21,23 +21,23 @@ interface BatchRow {
 }
 
 export async function processSingleBatchJob(db: DbInstance): Promise<boolean> {
-  const job = claimNextJob(db);
+  const job = await claimNextJob(db);
   if (!job) return false;
 
   try {
-    const batch = db
-      .prepare(
-        `SELECT id, organization_id, project_id, recording_id, object_key, sha256_digest
-         FROM recording_batches WHERE id = ?`
-      )
-      .get(job.batch_id) as BatchRow | undefined;
+    const batch = (await db.collection('recording_batches').findOne({
+      id: job.batch_id,
+    })) as BatchRow | null;
 
     if (!batch) {
-      markJobDone(db, job.id);
+      await markJobDone(db, job.id);
       return true;
     }
 
-    db.prepare(`UPDATE recording_batches SET status = 'processing' WHERE id = ?`).run(batch.id);
+    await db.collection('recording_batches').updateOne(
+      { id: batch.id },
+      { $set: { status: 'processing' } }
+    );
 
     const rawBytes = await objectStorage.getObject(batch.object_key);
     if (!rawBytes) {
@@ -53,104 +53,109 @@ export async function processSingleBatchJob(db: DbInstance): Promise<boolean> {
     let newErrors = 0;
     let insertedEvents = 0;
 
-    withTransaction(db, () => {
-      const insertEvent = db.prepare(
-        `INSERT INTO recording_events
-          (id, organization_id, recording_id, batch_id, event_id, type, timestamp_ms, url, level, message, selector, x, y, payload_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(recording_id, event_id) DO NOTHING`
-      );
+    let maxTs = payload.endedAt ?? payload.startedAt;
+    let minTs = payload.startedAt;
 
-      const insertError = db.prepare(
-        `INSERT INTO error_events
-          (id, organization_id, project_id, recording_id, fingerprint, level, message, stack, url, timestamp_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
+    const eventsToInsert: Array<Record<string, unknown>> = [];
+    const errorsToInsert: Array<Record<string, unknown>> = [];
 
-      let maxTs = payload.endedAt ?? payload.startedAt;
-      let minTs = payload.startedAt;
+    // Deduplicate against already stored event_ids for this recording
+    const existingEvents = (await db
+      .collection('recording_events')
+      .find({
+        recording_id: batch.recording_id,
+        event_id: { $in: payload.events.map((e) => e.eventId) },
+      })
+      .toArray()) as Array<{ event_id: string }>;
+    const existingIds = new Set(existingEvents.map((e) => e.event_id));
 
-      for (const ev of payload.events) {
-        const cleanUrl = ev.url ? sanitizeUrlForTelemetry(ev.url).slice(0, 1024) : null;
-        const cleanMsg = ev.message ? redactText(ev.message).slice(0, 4000) : null;
-        const cleanStack = ev.stack ? redactText(ev.stack).slice(0, 8000) : null;
-        const cleanData = ev.data ? JSON.stringify(redactObject(ev.data)) : null;
+    for (const ev of payload.events) {
+      const cleanUrl = ev.url ? sanitizeUrlForTelemetry(ev.url).slice(0, 1024) : null;
+      const cleanMsg = ev.message ? redactText(ev.message).slice(0, 4000) : null;
+      const cleanStack = ev.stack ? redactText(ev.stack).slice(0, 8000) : null;
+      const cleanData = ev.data ? JSON.stringify(redactObject(ev.data)) : null;
 
-        if (ev.timestamp > maxTs) maxTs = ev.timestamp;
-        if (ev.timestamp < minTs) minTs = ev.timestamp;
+      if (ev.timestamp > maxTs) maxTs = ev.timestamp;
+      if (ev.timestamp < minTs) minTs = ev.timestamp;
 
-        const r = insertEvent.run(
-          newId('rev'),
-          batch.organization_id,
-          batch.recording_id,
-          batch.id,
-          ev.eventId,
-          ev.type,
-          ev.timestamp,
-          cleanUrl,
-          ev.level ?? null,
-          cleanMsg,
-          ev.selector ? ev.selector.slice(0, 512) : null,
-          ev.x ?? null,
-          ev.y ?? null,
-          cleanData
-        );
+      if (existingIds.has(ev.eventId)) continue;
+      existingIds.add(ev.eventId);
 
-        if (r.changes > 0) {
-          insertedEvents++;
-          if (
-            ev.type === 'console_error' ||
-            ev.type === 'runtime_error' ||
-            ev.type === 'unhandled_rejection'
-          ) {
-            newErrors++;
-            const fingerprint = sha256Hex(`${batch.project_id}:${ev.type}:${(cleanMsg ?? '').slice(0, 120)}`).slice(0, 24);
-            insertError.run(
-              newId('err'),
-              batch.organization_id,
-              batch.project_id,
-              batch.recording_id,
-              fingerprint,
-              ev.level ?? 'error',
-              cleanMsg ?? 'Unknown browser error',
-              cleanStack,
-              cleanUrl,
-              ev.timestamp,
-              nowIso()
-            );
-          }
-        }
+      eventsToInsert.push({
+        id: newId('rev'),
+        organization_id: batch.organization_id,
+        recording_id: batch.recording_id,
+        batch_id: batch.id,
+        event_id: ev.eventId,
+        type: ev.type,
+        timestamp_ms: ev.timestamp,
+        url: cleanUrl,
+        level: ev.level ?? null,
+        message: cleanMsg,
+        selector: ev.selector ? ev.selector.slice(0, 512) : null,
+        x: ev.x ?? null,
+        y: ev.y ?? null,
+        payload_json: cleanData,
+      });
+      insertedEvents++;
+
+      if (
+        ev.type === 'console_error' ||
+        ev.type === 'runtime_error' ||
+        ev.type === 'unhandled_rejection'
+      ) {
+        newErrors++;
+        const fingerprint = sha256Hex(
+          `${batch.project_id}:${ev.type}:${(cleanMsg ?? '').slice(0, 120)}`
+        ).slice(0, 24);
+        errorsToInsert.push({
+          id: newId('err'),
+          organization_id: batch.organization_id,
+          project_id: batch.project_id,
+          recording_id: batch.recording_id,
+          fingerprint,
+          level: ev.level ?? 'error',
+          message: cleanMsg ?? 'Unknown browser error',
+          stack: cleanStack,
+          url: cleanUrl,
+          timestamp_ms: ev.timestamp,
+          created_at: nowIso(),
+        });
       }
+    }
 
-      const recStatus = payload.status === 'completed' ? 'completed' : payload.status === 'paused' ? 'paused' : 'active';
-      const durationMs = Math.max(0, maxTs - minTs);
+    if (eventsToInsert.length > 0) {
+      await db.collection('recording_events').insertMany(eventsToInsert, { ordered: false });
+    }
+    if (errorsToInsert.length > 0) {
+      await db.collection('error_events').insertMany(errorsToInsert);
+    }
 
-      db.prepare(
-        `UPDATE recordings
-         SET event_count = event_count + ?,
-             error_count = error_count + ?,
-             duration_ms = MAX(duration_ms, ?),
-             ended_at = CASE WHEN ? IS NOT NULL THEN ? ELSE ended_at END,
-             status = ?,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(
-        insertedEvents,
-        newErrors,
-        durationMs,
-        payload.endedAt ?? null,
-        payload.endedAt ?? null,
-        recStatus,
-        nowIso(),
-        batch.recording_id
-      );
+    const recStatus =
+      payload.status === 'completed'
+        ? 'completed'
+        : payload.status === 'paused'
+        ? 'paused'
+        : 'active';
+    const durationMs = Math.max(0, maxTs - minTs);
 
-      db.prepare(
-        `UPDATE recording_batches SET status = 'processed', processed_at = ? WHERE id = ?`
-      ).run(nowIso(), batch.id);
-    });
+    const recUpdate: Record<string, unknown> = {
+      $inc: { event_count: insertedEvents, error_count: newErrors },
+      $max: { duration_ms: durationMs },
+      $set: {
+        status: recStatus,
+        updated_at: nowIso(),
+        ...(payload.endedAt ? { ended_at: payload.endedAt } : {}),
+      },
+    };
+    await db.collection('recordings').updateOne({ id: batch.recording_id }, recUpdate);
 
-    markJobDone(db, job.id);
+    await db.collection('recording_batches').updateOne(
+      { id: batch.id },
+      { $set: { status: 'processed', processed_at: nowIso() } }
+    );
+
+    await markJobDone(db, job.id);
 
     broadcastOrgEvent(batch.organization_id, {
       type: 'recording:updated',
@@ -164,9 +169,16 @@ export async function processSingleBatchJob(db: DbInstance): Promise<boolean> {
     return true;
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Worker processing failure';
-    logger.error('Ingestion worker job failed', { jobId: job.id, batchId: job.batch_id, error: message, attempt: job.attempts });
-    markJobFailed(db, job, message);
-    db.prepare(`UPDATE recording_batches SET status = 'failed' WHERE id = ?`).run(job.batch_id);
+    logger.error('Ingestion worker job failed', {
+      jobId: job.id,
+      batchId: job.batch_id,
+      error: message,
+      attempt: job.attempts,
+    });
+    await markJobFailed(db, job, message);
+    await db
+      .collection('recording_batches')
+      .updateOne({ id: job.batch_id }, { $set: { status: 'failed' } });
     return true;
   }
 }
@@ -194,7 +206,9 @@ export class IngestionWorker {
       this.running = true;
       void drainAllPendingJobs(this.db, 10)
         .catch((err) => {
-          logger.error('Ingestion worker loop error', { error: err instanceof Error ? err.message : String(err) });
+          logger.error('Ingestion worker loop error', {
+            error: err instanceof Error ? err.message : String(err),
+          });
         })
         .finally(() => {
           this.running = false;

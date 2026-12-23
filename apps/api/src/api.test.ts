@@ -4,14 +4,13 @@ import assert from 'node:assert/strict';
 process.env.NODE_ENV = 'test';
 process.env.LOG_LEVEL = 'error';
 
-import { createDatabase, setDbForTest } from './db/database.js';
+import { connectDatabase } from './db/database.js';
 import { buildServer } from './server.js';
 import { drainAllPendingJobs } from './services/worker.js';
 import { computeTotpCode } from './services/crypto.js';
 
 async function setupApp() {
-  const db = createDatabase(':memory:');
-  setDbForTest(db);
+  const db = await connectDatabase(':memory:');
   const app = await buildServer();
   await app.ready();
   return { app, db };

@@ -1,409 +1,396 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { Collection, Db, Document, MongoClient } from 'mongodb';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
 
-export type DbInstance = DatabaseSync;
+export type DbDoc = Record<string, unknown>;
 
-const SQLITE_SCHEMA = `
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
-
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  bio TEXT NOT NULL DEFAULT '',
-  avatar_url TEXT,
-  theme_preference TEXT NOT NULL DEFAULT 'system',
-  sound_enabled INTEGER NOT NULL DEFAULT 1,
-  shortcuts_enabled INTEGER NOT NULL DEFAULT 1,
-  email_notifications INTEGER NOT NULL DEFAULT 1,
-  google_sub TEXT,
-  mfa_enabled INTEGER NOT NULL DEFAULT 0,
-  mfa_secret_enc TEXT,
-  is_demo INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS newsletter_subscribers (
-  id TEXT PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE,
-  status TEXT NOT NULL DEFAULT 'subscribed' CHECK (status IN ('subscribed', 'unsubscribed')),
-  unsubscribe_token TEXT NOT NULL UNIQUE,
-  consent_at TEXT NOT NULL,
-  unsubscribed_at TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS auth_sessions (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  refresh_token_hash TEXT NOT NULL UNIQUE,
-  token_family TEXT NOT NULL,
-  user_agent TEXT,
-  ip_address TEXT,
-  expires_at TEXT NOT NULL,
-  revoked_at TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
-CREATE INDEX IF NOT EXISTS idx_auth_sessions_family ON auth_sessions(token_family);
-
-CREATE TABLE IF NOT EXISTS password_resets (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  expires_at TEXT NOT NULL,
-  used_at TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS email_verifications (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  code_hash TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  used_at TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_email_verifications_user ON email_verifications(user_id);
-
-CREATE TABLE IF NOT EXISTS oauth_exchanges (
-  id TEXT PRIMARY KEY,
-  code_hash TEXT NOT NULL UNIQUE,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  session_id TEXT NOT NULL,
-  access_token TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  used_at TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS organizations (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  slug TEXT NOT NULL UNIQUE,
-  logo_url TEXT NOT NULL DEFAULT '',
-  is_demo INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS memberships (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'developer', 'viewer')),
-  created_at TEXT NOT NULL,
-  UNIQUE (organization_id, user_id)
-);
-CREATE INDEX IF NOT EXISTS idx_memberships_user ON memberships(user_id);
-
-CREATE TABLE IF NOT EXISTS invitations (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  email TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin', 'developer', 'viewer')),
-  token_hash TEXT NOT NULL UNIQUE,
-  invited_by TEXT NOT NULL REFERENCES users(id),
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'revoked', 'expired')),
-  expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_invitations_org ON invitations(organization_id, status);
-
-CREATE TABLE IF NOT EXISTS projects (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  slug TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  retention_days INTEGER NOT NULL DEFAULT 30,
-  sampling_rate REAL NOT NULL DEFAULT 1.0,
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'archived')),
-  is_demo INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE (organization_id, slug)
-);
-CREATE INDEX IF NOT EXISTS idx_projects_org ON projects(organization_id);
-
-CREATE TABLE IF NOT EXISTS websites (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  origin TEXT NOT NULL,
-  environment TEXT NOT NULL DEFAULT 'production' CHECK (environment IN ('production', 'staging', 'development')),
-  verified INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL,
-  UNIQUE (project_id, origin)
-);
-
-CREATE TABLE IF NOT EXISTS api_keys (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  key_prefix TEXT NOT NULL,
-  key_hash TEXT NOT NULL UNIQUE,
-  scopes TEXT NOT NULL DEFAULT 'ingest',
-  last_used_at TEXT,
-  expires_at TEXT,
-  revoked_at TEXT,
-  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_api_keys_project ON api_keys(project_id);
-
-CREATE TABLE IF NOT EXISTS recordings (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  session_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'processing' CHECK (status IN ('active', 'paused', 'completed', 'processing', 'failed', 'expired')),
-  source TEXT NOT NULL DEFAULT 'sdk' CHECK (source IN ('sdk', 'extension', 'demo')),
-  page_url TEXT NOT NULL,
-  page_title TEXT NOT NULL DEFAULT '',
-  user_agent TEXT NOT NULL DEFAULT '',
-  viewport_width INTEGER NOT NULL DEFAULT 1280,
-  viewport_height INTEGER NOT NULL DEFAULT 720,
-  consent_granted INTEGER NOT NULL DEFAULT 1,
-  consent_policy_version TEXT NOT NULL DEFAULT '1.0',
-  started_at INTEGER NOT NULL,
-  ended_at INTEGER,
-  duration_ms INTEGER NOT NULL DEFAULT 0,
-  event_count INTEGER NOT NULL DEFAULT 0,
-  error_count INTEGER NOT NULL DEFAULT 0,
-  tags_json TEXT NOT NULL DEFAULT '[]',
-  is_demo INTEGER NOT NULL DEFAULT 0,
-  expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  UNIQUE (project_id, session_id)
-);
-CREATE INDEX IF NOT EXISTS idx_recordings_org_created ON recordings(organization_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_recordings_project_created ON recordings(project_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_recordings_errors ON recordings(organization_id, error_count DESC);
-
-CREATE TABLE IF NOT EXISTS recording_batches (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
-  idempotency_key TEXT NOT NULL,
-  sequence_number INTEGER NOT NULL,
-  object_key TEXT NOT NULL,
-  sha256_digest TEXT NOT NULL,
-  byte_size INTEGER NOT NULL,
-  event_count INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'processed', 'failed')),
-  created_at TEXT NOT NULL,
-  processed_at TEXT,
-  UNIQUE (recording_id, idempotency_key)
-);
-CREATE INDEX IF NOT EXISTS idx_batches_recording_seq ON recording_batches(recording_id, sequence_number);
-
-CREATE TABLE IF NOT EXISTS recording_events (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
-  batch_id TEXT NOT NULL REFERENCES recording_batches(id) ON DELETE CASCADE,
-  event_id TEXT NOT NULL,
-  type TEXT NOT NULL,
-  timestamp_ms INTEGER NOT NULL,
-  url TEXT,
-  level TEXT,
-  message TEXT,
-  selector TEXT,
-  x REAL,
-  y REAL,
-  payload_json TEXT,
-  UNIQUE (recording_id, event_id)
-);
-CREATE INDEX IF NOT EXISTS idx_rec_events_timeline ON recording_events(recording_id, timestamp_ms ASC);
-
-CREATE TABLE IF NOT EXISTS error_events (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  recording_id TEXT NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
-  fingerprint TEXT NOT NULL,
-  level TEXT NOT NULL DEFAULT 'error',
-  message TEXT NOT NULL,
-  stack TEXT,
-  url TEXT,
-  timestamp_ms INTEGER NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_error_events_org_created ON error_events(organization_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_error_events_recording ON error_events(recording_id, timestamp_ms ASC);
-
-CREATE TABLE IF NOT EXISTS bug_reports (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  recording_id TEXT REFERENCES recordings(id) ON DELETE SET NULL,
-  reporter_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-  assignee_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-  title TEXT NOT NULL,
-  description TEXT NOT NULL,
-  severity TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
-  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'investigating', 'in_progress', 'resolved', 'closed', 'wont_fix')),
-  reproduction_steps TEXT NOT NULL DEFAULT '',
-  expected_behavior TEXT NOT NULL DEFAULT '',
-  actual_behavior TEXT NOT NULL DEFAULT '',
-  error_timestamp_ms INTEGER,
-  tags_json TEXT NOT NULL DEFAULT '[]',
-  is_demo INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_bugs_org_created ON bug_reports(organization_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_bugs_project_status ON bug_reports(project_id, status);
-
-CREATE TABLE IF NOT EXISTS attachments (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  bug_report_id TEXT NOT NULL REFERENCES bug_reports(id) ON DELETE CASCADE,
-  uploaded_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-  filename TEXT NOT NULL,
-  mime_type TEXT NOT NULL,
-  byte_size INTEGER NOT NULL,
-  object_key TEXT NOT NULL,
-  sha256_digest TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS comments (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  bug_report_id TEXT NOT NULL REFERENCES bug_reports(id) ON DELETE CASCADE,
-  author_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-  body TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_comments_bug ON comments(bug_report_id, created_at ASC);
-
-CREATE TABLE IF NOT EXISTS integrations (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'disconnected',
-  config_json TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit_logs (
-  id TEXT PRIMARY KEY,
-  organization_id TEXT REFERENCES organizations(id) ON DELETE CASCADE,
-  actor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-  action TEXT NOT NULL,
-  resource_type TEXT NOT NULL,
-  resource_id TEXT,
-  ip_address TEXT,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_audit_org_created ON audit_logs(organization_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS ingestion_jobs (
-  id TEXT PRIMARY KEY,
-  batch_id TEXT NOT NULL UNIQUE REFERENCES recording_batches(id) ON DELETE CASCADE,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'done', 'dead')),
-  attempts INTEGER NOT NULL DEFAULT 0,
-  max_attempts INTEGER NOT NULL DEFAULT 5,
-  next_run_at INTEGER NOT NULL,
-  locked_until INTEGER,
-  last_error TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_jobs_poll ON ingestion_jobs(status, next_run_at ASC);
-`;
-
-let singletonDb: DatabaseSync | null = null;
-
-function runMigrations(db: DatabaseSync): void {
-  const cols = db.prepare(`PRAGMA table_info(users)`).all() as Array<{ name: string }>;
-  const existing = new Set(cols.map((c) => c.name));
-  const additions: Array<[string, string]> = [
-    ['bio', `ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''`],
-    ['avatar_url', `ALTER TABLE users ADD COLUMN avatar_url TEXT`],
-    ['theme_preference', `ALTER TABLE users ADD COLUMN theme_preference TEXT NOT NULL DEFAULT 'system'`],
-    ['sound_enabled', `ALTER TABLE users ADD COLUMN sound_enabled INTEGER NOT NULL DEFAULT 1`],
-    ['shortcuts_enabled', `ALTER TABLE users ADD COLUMN shortcuts_enabled INTEGER NOT NULL DEFAULT 1`],
-    ['email_notifications', `ALTER TABLE users ADD COLUMN email_notifications INTEGER NOT NULL DEFAULT 1`],
-    ['google_sub', `ALTER TABLE users ADD COLUMN google_sub TEXT`],
-    ['email_verified', `ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0`],
-  ];
-  for (const [col, sql] of additions) {
-    if (!existing.has(col)) {
-      db.exec(sql);
-    }
-  }
-  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL`);
-
-  const orgCols = db.prepare(`PRAGMA table_info(organizations)`).all() as Array<{ name: string }>;
-  const existingOrg = new Set(orgCols.map((c) => c.name));
-  if (!existingOrg.has('logo_url')) {
-    db.exec(`ALTER TABLE organizations ADD COLUMN logo_url TEXT NOT NULL DEFAULT ''`);
-  }
+export interface FindCursorLike<T> {
+  sort(spec: Record<string, 1 | -1>): FindCursorLike<T>;
+  skip(n: number): FindCursorLike<T>;
+  limit(n: number): FindCursorLike<T>;
+  toArray(): Promise<T[]>;
 }
 
-export function createDatabase(filePath?: string): DatabaseSync {
-  const targetPath = filePath ?? config.sqlitePath;
-  if (targetPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  }
-  const db = new DatabaseSync(targetPath);
-  db.exec(SQLITE_SCHEMA);
-  runMigrations(db);
-  logger.info('Database initialized', { engine: 'sqlite', path: targetPath === ':memory:' ? ':memory:' : path.basename(targetPath) });
-  return db;
+export interface CollectionLike<T extends Document = DbDoc> {
+  findOne(filter: Record<string, unknown>): Promise<T | null>;
+  find(filter?: Record<string, unknown>): FindCursorLike<T>;
+  insertOne(doc: T): Promise<{ acknowledged: boolean }>;
+  insertMany(docs: T[], options?: { ordered?: boolean }): Promise<{ insertedCount: number }>;
+  updateOne(
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>,
+    options?: { upsert?: boolean }
+  ): Promise<{ matchedCount: number; modifiedCount: number }>;
+  updateMany(
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>
+  ): Promise<{ matchedCount: number; modifiedCount: number }>;
+  deleteOne(filter: Record<string, unknown>): Promise<{ deletedCount: number }>;
+  deleteMany(filter: Record<string, unknown>): Promise<{ deletedCount: number }>;
+  countDocuments(filter?: Record<string, unknown>): Promise<number>;
+  createIndex(spec: Record<string, 1 | -1>, options?: Record<string, unknown>): Promise<string>;
 }
 
-export function getDb(): DatabaseSync {
-  if (!singletonDb) {
-    singletonDb = createDatabase();
-  }
-  return singletonDb;
-}
-
-export function setDbForTest(db: DatabaseSync): void {
-  singletonDb = db;
-}
-
-export function closeDb(): void {
-  if (singletonDb) {
-    singletonDb.close();
-    singletonDb = null;
-  }
-}
-
-export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback errors
-    }
-    throw err;
-  }
+export interface DbInstance {
+  collection<T extends Document = DbDoc>(name: string): CollectionLike<T>;
 }
 
 export function nowIso(): string {
   return new Date().toISOString();
 }
+
+// ---------------------------------------------------------------------------
+// In-memory Mongo-compatible implementation for offline unit/API tests & dev
+// when MONGODB_URI is not configured.
+// ---------------------------------------------------------------------------
+function matchCondition(val: unknown, cond: unknown): boolean {
+  if (cond === null || typeof cond !== 'object' || Array.isArray(cond) || cond instanceof RegExp) {
+    if (cond instanceof RegExp) return typeof val === 'string' && cond.test(val);
+    return val === cond;
+  }
+  const ops = cond as Record<string, unknown>;
+  for (const [op, target] of Object.entries(ops)) {
+    if (op === '$eq' && val !== target) return false;
+    else if (op === '$ne' && val === target) return false;
+    else if (op === '$in' && (!Array.isArray(target) || !target.includes(val))) return false;
+    else if (op === '$nin' && Array.isArray(target) && target.includes(val)) return false;
+    else if (op === '$gt' && !(typeof val === typeof target && (val as number | string) > (target as number | string))) return false;
+    else if (op === '$gte' && !(typeof val === typeof target && (val as number | string) >= (target as number | string))) return false;
+    else if (op === '$lt' && !(typeof val === typeof target && (val as number | string) < (target as number | string))) return false;
+    else if (op === '$lte' && !(typeof val === typeof target && (val as number | string) <= (target as number | string))) return false;
+    else if (op === '$regex') {
+      const re = target instanceof RegExp ? target : new RegExp(String(target), String(ops.$options ?? ''));
+      if (typeof val !== 'string' || !re.test(val)) return false;
+    } else if (op === '$type') {
+      if (target === 'string' && typeof val !== 'string') return false;
+    } else if (op === '$exists') {
+      const exists = val !== undefined;
+      if (Boolean(target) !== exists) return false;
+    }
+  }
+  return true;
+}
+
+function matchesFilter(doc: DbDoc, filter: Record<string, unknown>): boolean {
+  for (const [key, cond] of Object.entries(filter)) {
+    if (key === '$or' && Array.isArray(cond)) {
+      if (!cond.some((sub) => matchesFilter(doc, sub as Record<string, unknown>))) return false;
+    } else if (key === '$and' && Array.isArray(cond)) {
+      if (!cond.every((sub) => matchesFilter(doc, sub as Record<string, unknown>))) return false;
+    } else {
+      if (!matchCondition(doc[key], cond)) return false;
+    }
+  }
+  return true;
+}
+
+function applyUpdate(doc: DbDoc, update: Record<string, unknown>): void {
+  if (update.$set && typeof update.$set === 'object') {
+    for (const [k, v] of Object.entries(update.$set as Record<string, unknown>)) {
+      doc[k] = v;
+    }
+  }
+  if (update.$inc && typeof update.$inc === 'object') {
+    for (const [k, v] of Object.entries(update.$inc as Record<string, unknown>)) {
+      doc[k] = (Number(doc[k]) || 0) + Number(v);
+    }
+  }
+  if (update.$max && typeof update.$max === 'object') {
+    for (const [k, v] of Object.entries(update.$max as Record<string, unknown>)) {
+      const cur = doc[k];
+      if (cur === undefined || cur === null || (v as number | string) > (cur as number | string)) {
+        doc[k] = v;
+      }
+    }
+  }
+  if (update.$setOnInsert && typeof update.$setOnInsert === 'object') {
+    for (const [k, v] of Object.entries(update.$setOnInsert as Record<string, unknown>)) {
+      if (doc[k] === undefined) doc[k] = v;
+    }
+  }
+}
+
+interface UniqueIndexDef {
+  fields: string[];
+  partialFilterExpression?: Record<string, unknown>;
+}
+
+class InMemoryCollection<T extends Document = DbDoc> implements CollectionLike<T> {
+  private docs: DbDoc[] = [];
+  private uniqueIndexes: UniqueIndexDef[] = [];
+
+  private checkUnique(candidate: DbDoc, skipDoc?: DbDoc): void {
+    for (const idx of this.uniqueIndexes) {
+      if (idx.partialFilterExpression && !matchesFilter(candidate, idx.partialFilterExpression)) {
+        continue;
+      }
+      for (const existing of this.docs) {
+        if (existing === skipDoc) continue;
+        if (idx.partialFilterExpression && !matchesFilter(existing, idx.partialFilterExpression)) {
+          continue;
+        }
+        const same = idx.fields.every((f) => existing[f] === candidate[f]);
+        if (same) {
+          const err = new Error(`E11000 duplicate key error on ${idx.fields.join(',')}`) as Error & { code: number };
+          err.code = 11000;
+          throw err;
+        }
+      }
+    }
+  }
+
+  async findOne(filter: Record<string, unknown>): Promise<T | null> {
+    const found = this.docs.find((d) => matchesFilter(d, filter));
+    return found ? (structuredClone(found) as T) : null;
+  }
+
+  find(filter: Record<string, unknown> = {}): FindCursorLike<T> {
+    let sortSpec: Record<string, 1 | -1> | null = null;
+    let skipCount = 0;
+    let limitCount: number | null = null;
+    const docsRef = this.docs;
+
+    const cursor: FindCursorLike<T> = {
+      sort(spec) {
+        sortSpec = spec;
+        return cursor;
+      },
+      skip(n) {
+        skipCount = Math.max(0, n);
+        return cursor;
+      },
+      limit(n) {
+        limitCount = Math.max(0, n);
+        return cursor;
+      },
+      async toArray() {
+        let out = docsRef.filter((d) => matchesFilter(d, filter)).map((d) => structuredClone(d));
+        if (sortSpec) {
+          const entries = Object.entries(sortSpec);
+          out.sort((a, b) => {
+            for (const [field, dir] of entries) {
+              const av = a[field] as string | number | null | undefined;
+              const bv = b[field] as string | number | null | undefined;
+              if (av === bv) continue;
+              if (av === undefined || av === null) return -1 * dir;
+              if (bv === undefined || bv === null) return 1 * dir;
+              return av < bv ? -1 * dir : 1 * dir;
+            }
+            return 0;
+          });
+        }
+        if (skipCount > 0) out = out.slice(skipCount);
+        if (limitCount !== null) out = out.slice(0, limitCount);
+        return out as T[];
+      },
+    };
+    return cursor;
+  }
+
+  async insertOne(doc: T): Promise<{ acknowledged: boolean }> {
+    const copy = structuredClone(doc) as DbDoc;
+    this.checkUnique(copy);
+    this.docs.push(copy);
+    return { acknowledged: true };
+  }
+
+  async insertMany(docs: T[], options?: { ordered?: boolean }): Promise<{ insertedCount: number }> {
+    let insertedCount = 0;
+    for (const d of docs) {
+      try {
+        await this.insertOne(d);
+        insertedCount++;
+      } catch (err) {
+        if (options?.ordered === false && (err as { code?: number })?.code === 11000) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    return { insertedCount };
+  }
+
+  async updateOne(
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>,
+    options?: { upsert?: boolean }
+  ): Promise<{ matchedCount: number; modifiedCount: number }> {
+    const target = this.docs.find((d) => matchesFilter(d, filter));
+    if (!target) {
+      if (options?.upsert) {
+        const fresh: DbDoc = { ...filter };
+        applyUpdate(fresh, update);
+        this.checkUnique(fresh);
+        this.docs.push(fresh);
+        return { matchedCount: 0, modifiedCount: 1 };
+      }
+      return { matchedCount: 0, modifiedCount: 0 };
+    }
+    const preview = structuredClone(target);
+    applyUpdate(preview, update);
+    this.checkUnique(preview, target);
+    applyUpdate(target, update);
+    return { matchedCount: 1, modifiedCount: 1 };
+  }
+
+  async updateMany(
+    filter: Record<string, unknown>,
+    update: Record<string, unknown>
+  ): Promise<{ matchedCount: number; modifiedCount: number }> {
+    let matchedCount = 0;
+    for (const d of this.docs) {
+      if (matchesFilter(d, filter)) {
+        matchedCount++;
+        applyUpdate(d, update);
+      }
+    }
+    return { matchedCount, modifiedCount: matchedCount };
+  }
+
+  async deleteOne(filter: Record<string, unknown>): Promise<{ deletedCount: number }> {
+    const idx = this.docs.findIndex((d) => matchesFilter(d, filter));
+    if (idx === -1) return { deletedCount: 0 };
+    this.docs.splice(idx, 1);
+    return { deletedCount: 1 };
+  }
+
+  async deleteMany(filter: Record<string, unknown>): Promise<{ deletedCount: number }> {
+    const before = this.docs.length;
+    this.docs = this.docs.filter((d) => !matchesFilter(d, filter));
+    return { deletedCount: before - this.docs.length };
+  }
+
+  async countDocuments(filter: Record<string, unknown> = {}): Promise<number> {
+    return this.docs.filter((d) => matchesFilter(d, filter)).length;
+  }
+
+  async createIndex(spec: Record<string, 1 | -1>, options?: Record<string, unknown>): Promise<string> {
+    if (options?.unique) {
+      this.uniqueIndexes.push({
+        fields: Object.keys(spec),
+        partialFilterExpression: options.partialFilterExpression as Record<string, unknown> | undefined,
+      });
+    }
+    return Object.keys(spec).join('_');
+  }
+}
+
+class InMemoryMongoDb implements DbInstance {
+  private cols = new Map<string, InMemoryCollection>();
+
+  collection<T extends Document = DbDoc>(name: string): CollectionLike<T> {
+    let col = this.cols.get(name);
+    if (!col) {
+      col = new InMemoryCollection();
+      this.cols.set(name, col);
+    }
+    return col as unknown as CollectionLike<T>;
+  }
+}
+
+class RealMongoDb implements DbInstance {
+  constructor(private readonly db: Db) {}
+  collection<T extends Document = DbDoc>(name: string): CollectionLike<T> {
+    return this.db.collection<T>(name) as unknown as CollectionLike<T>;
+  }
+}
+
+async function ensureIndexes(db: DbInstance): Promise<void> {
+  await Promise.all([
+    db.collection('users').createIndex({ id: 1 }, { unique: true }),
+    db.collection('users').createIndex({ email: 1 }, { unique: true }),
+    db.collection('users').createIndex(
+      { google_sub: 1 },
+      { unique: true, partialFilterExpression: { google_sub: { $type: 'string' } } }
+    ),
+    db.collection('newsletter_subscribers').createIndex({ email: 1 }, { unique: true }),
+    db.collection('newsletter_subscribers').createIndex({ unsubscribe_token: 1 }, { unique: true }),
+    db.collection('auth_sessions').createIndex({ id: 1 }, { unique: true }),
+    db.collection('auth_sessions').createIndex({ refresh_token_hash: 1 }, { unique: true }),
+    db.collection('auth_sessions').createIndex({ user_id: 1 }),
+    db.collection('password_resets').createIndex({ token_hash: 1 }, { unique: true }),
+    db.collection('email_verifications').createIndex({ user_id: 1 }),
+    db.collection('oauth_exchanges').createIndex({ code_hash: 1 }, { unique: true }),
+    db.collection('organizations').createIndex({ id: 1 }, { unique: true }),
+    db.collection('organizations').createIndex({ slug: 1 }, { unique: true }),
+    db.collection('memberships').createIndex({ id: 1 }, { unique: true }),
+    db.collection('memberships').createIndex({ organization_id: 1, user_id: 1 }, { unique: true }),
+    db.collection('memberships').createIndex({ user_id: 1 }),
+    db.collection('invitations').createIndex({ id: 1 }, { unique: true }),
+    db.collection('invitations').createIndex({ token_hash: 1 }, { unique: true }),
+    db.collection('projects').createIndex({ id: 1 }, { unique: true }),
+    db.collection('projects').createIndex({ organization_id: 1, slug: 1 }, { unique: true }),
+    db.collection('websites').createIndex({ id: 1 }, { unique: true }),
+    db.collection('websites').createIndex({ project_id: 1, origin: 1 }, { unique: true }),
+    db.collection('api_keys').createIndex({ id: 1 }, { unique: true }),
+    db.collection('api_keys').createIndex({ key_hash: 1 }, { unique: true }),
+    db.collection('recordings').createIndex({ id: 1 }, { unique: true }),
+    db.collection('recordings').createIndex({ project_id: 1, session_id: 1 }, { unique: true }),
+    db.collection('recordings').createIndex({ organization_id: 1, created_at: -1 }),
+    db.collection('recording_batches').createIndex({ id: 1 }, { unique: true }),
+    db.collection('recording_batches').createIndex({ recording_id: 1, idempotency_key: 1 }, { unique: true }),
+    db.collection('recording_events').createIndex({ recording_id: 1, event_id: 1 }, { unique: true }),
+    db.collection('recording_events').createIndex({ recording_id: 1, timestamp_ms: 1 }),
+    db.collection('error_events').createIndex({ organization_id: 1, created_at: -1 }),
+    db.collection('error_events').createIndex({ recording_id: 1, timestamp_ms: 1 }),
+    db.collection('bug_reports').createIndex({ id: 1 }, { unique: true }),
+    db.collection('bug_reports').createIndex({ organization_id: 1, created_at: -1 }),
+    db.collection('attachments').createIndex({ id: 1 }, { unique: true }),
+    db.collection('comments').createIndex({ bug_report_id: 1, created_at: 1 }),
+    db.collection('audit_logs').createIndex({ organization_id: 1, created_at: -1 }),
+    db.collection('ingestion_jobs').createIndex({ id: 1 }, { unique: true }),
+    db.collection('ingestion_jobs').createIndex({ batch_id: 1 }, { unique: true }),
+    db.collection('ingestion_jobs').createIndex({ status: 1, next_run_at: 1 }),
+  ]);
+}
+
+let singletonClient: MongoClient | null = null;
+let singletonDb: DbInstance | null = null;
+
+export async function connectDatabase(uriOverride?: string): Promise<DbInstance> {
+  const uri = uriOverride ?? config.mongodbUri;
+  if (!uri || uri === ':memory:') {
+    if (config.isProd && !uri) {
+      throw new Error('MONGODB_URI is required in production');
+    }
+    const mem = new InMemoryMongoDb();
+    await ensureIndexes(mem);
+    singletonDb = mem;
+    logger.info('Database initialized', { engine: 'mongodb-memory' });
+    return mem;
+  }
+
+  const client = new MongoClient(uri, {
+    maxPoolSize: 20,
+    serverSelectionTimeoutMS: 10_000,
+  });
+  await client.connect();
+  const db = new RealMongoDb(client.db(config.mongodbDbName));
+  await ensureIndexes(db);
+  singletonClient = client;
+  singletonDb = db;
+  logger.info('Database initialized', { engine: 'mongodb', db: config.mongodbDbName });
+  return db;
+}
+
+export function getDb(): DbInstance {
+  if (!singletonDb) {
+    throw new Error('Database not initialized. Call connectDatabase() first.');
+  }
+  return singletonDb;
+}
+
+export function setDbForTest(db: DbInstance): void {
+  singletonDb = db;
+}
+
+export async function closeDb(): Promise<void> {
+  if (singletonClient) {
+    await singletonClient.close();
+    singletonClient = null;
+  }
+  singletonDb = null;
+}
+
+// Re-export Collection type for convenience if needed
+export type { Collection };

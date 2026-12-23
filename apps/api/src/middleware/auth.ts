@@ -55,21 +55,21 @@ export async function requireAuth(request: FastifyRequest, _reply: FastifyReply)
   }
 
   const db = getDb();
-  const session = db
-    .prepare(`SELECT id, user_id, revoked_at, expires_at FROM auth_sessions WHERE id = ? AND user_id = ?`)
-    .get(payload.sid, payload.sub) as
-    | { id: string; user_id: string; revoked_at: string | null; expires_at: string }
-    | undefined;
+  const session = (await db.collection('auth_sessions').findOne({
+    id: payload.sid,
+    user_id: payload.sub,
+  })) as { id: string; user_id: string; revoked_at: string | null; expires_at: string } | null;
 
   if (!session || session.revoked_at || session.expires_at < nowIso()) {
     throw Errors.unauthorized('Session has been revoked or expired');
   }
 
-  const user = db
-    .prepare(`SELECT id, email, name, mfa_enabled FROM users WHERE id = ?`)
-    .get(payload.sub) as
-    | { id: string; email: string; name: string; mfa_enabled: number }
-    | undefined;
+  const user = (await db.collection('users').findOne({ id: payload.sub })) as {
+    id: string;
+    email: string;
+    name: string;
+    mfa_enabled: boolean | number;
+  } | null;
 
   if (!user) {
     throw Errors.unauthorized();
@@ -84,7 +84,10 @@ export async function requireAuth(request: FastifyRequest, _reply: FastifyReply)
   };
 }
 
-export function resolveOrgMembership(request: FastifyRequest, orgIdParam?: string): OrgContext {
+export async function resolveOrgMembership(
+  request: FastifyRequest,
+  orgIdParam?: string
+): Promise<OrgContext> {
   if (!request.authUser) throw Errors.unauthorized();
   const db = getDb();
 
@@ -93,21 +96,24 @@ export function resolveOrgMembership(request: FastifyRequest, orgIdParam?: strin
     (request.headers['x-organization-id'] as string | undefined) ||
     undefined;
 
-  let membership: { organization_id: string; role: Role } | undefined;
+  let membership: { organization_id: string; role: Role } | null = null;
 
   if (requestedOrgId) {
-    membership = db
-      .prepare(`SELECT organization_id, role FROM memberships WHERE user_id = ? AND organization_id = ?`)
-      .get(request.authUser.id, requestedOrgId) as { organization_id: string; role: Role } | undefined;
+    membership = (await db.collection('memberships').findOne({
+      user_id: request.authUser.id,
+      organization_id: requestedOrgId,
+    })) as { organization_id: string; role: Role } | null;
     if (!membership) {
       throw Errors.forbidden('You do not have access to this organization');
     }
   } else {
-    membership = db
-      .prepare(
-        `SELECT organization_id, role FROM memberships WHERE user_id = ? ORDER BY created_at ASC LIMIT 1`
-      )
-      .get(request.authUser.id) as { organization_id: string; role: Role } | undefined;
+    const list = (await db
+      .collection('memberships')
+      .find({ user_id: request.authUser.id })
+      .sort({ created_at: 1 })
+      .limit(1)
+      .toArray()) as Array<{ organization_id: string; role: Role }>;
+    membership = list[0] ?? null;
     if (!membership) {
       throw Errors.forbidden('No organization membership found');
     }
@@ -118,10 +124,13 @@ export function resolveOrgMembership(request: FastifyRequest, orgIdParam?: strin
   return ctx;
 }
 
-export function requirePermission(permission: Permission, orgIdGetter?: (req: FastifyRequest) => string | undefined) {
+export function requirePermission(
+  permission: Permission,
+  orgIdGetter?: (req: FastifyRequest) => string | undefined
+) {
   return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     await requireAuth(request, reply);
-    const ctx = resolveOrgMembership(request, orgIdGetter?.(request));
+    const ctx = await resolveOrgMembership(request, orgIdGetter?.(request));
     if (!hasPermission(ctx.role, permission)) {
       throw Errors.forbidden(`Missing required permission: ${permission}`);
     }
@@ -137,21 +146,14 @@ export async function requireApiKey(request: FastifyRequest, _reply: FastifyRepl
 
   const db = getDb();
   const keyHash = hashApiKey(keyStr);
-  const row = db
-    .prepare(
-      `SELECT id, organization_id, project_id, scopes, expires_at, revoked_at
-       FROM api_keys WHERE key_hash = ?`
-    )
-    .get(keyHash) as
-    | {
-        id: string;
-        organization_id: string;
-        project_id: string;
-        scopes: string;
-        expires_at: string | null;
-        revoked_at: string | null;
-      }
-    | undefined;
+  const row = (await db.collection('api_keys').findOne({ key_hash: keyHash })) as {
+    id: string;
+    organization_id: string;
+    project_id: string;
+    scopes: string;
+    expires_at: string | null;
+    revoked_at: string | null;
+  } | null;
 
   if (!row || row.revoked_at || (row.expires_at && row.expires_at < nowIso())) {
     throw Errors.unauthorized('API key is invalid, expired, or revoked');
@@ -162,7 +164,7 @@ export async function requireApiKey(request: FastifyRequest, _reply: FastifyRepl
     throw Errors.forbidden('API key does not have ingest scope');
   }
 
-  db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`).run(nowIso(), row.id);
+  await db.collection('api_keys').updateOne({ id: row.id }, { $set: { last_used_at: nowIso() } });
 
   request.apiKeyCtx = {
     id: row.id,
